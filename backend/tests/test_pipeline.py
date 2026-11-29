@@ -270,7 +270,7 @@ def test_three_periods_short_span_insufficient(conn):
 
 
 def test_gap_larger_than_one_year_insufficient(conn):
-    """3 期、首末跨度够，但中间缺口 >365 天 → 不足。"""
+    """3 期、首末跨度够，但中间缺口 >365 天 → 不足（最长段也只有 1 期）。"""
     storage.upsert_xiaoqu(conn, {"id": "北京|西城|大缺口D", "city": "北京",
                                  "district": "西城", "name": "大缺口D"})
     weeks = ["2023-W01", "2024-W30", "2026-W30"]
@@ -280,6 +280,33 @@ def test_gap_larger_than_one_year_insufficient(conn):
         })
     recompute(conn, xiaoqu_ids=["北京|西城|大缺口D"])
     assert all(r["temperature"] is None for r in storage.get_metric_series(conn, "北京|西城|大缺口D"))
+
+
+def test_isolated_2019_point_does_not_poison_recent_segment(conn):
+    """2019 孤点 + 近一年连续期次：按最长连续段判定应合格（docs/45 P1-3）。
+
+    旧行为：2019-02 到 2025-11 之间 6.75 年的缺口 >365 天 → 整条序列判死，
+    该小区温度被置空——尽管它最近一年的数据完全充足。实测有 15 个小区被这样误杀。
+    """
+    from shikar.pipeline import is_sufficient
+
+    xid = "北京|西城|孤点F"
+    storage.upsert_xiaoqu(conn, {"id": xid, "city": "北京", "district": "西城", "name": "孤点F"})
+    # 2019 孤点 + 近一年每 28 天一期（共 15 期，跨度 392 天）。
+    storage.upsert_metric(conn, {"xiaoqu_id": xid, "week": "2019-02", "price": 70000.0})
+    for i in range(15):
+        storage.upsert_metric(conn, {
+            "xiaoqu_id": xid, "week": _week_at(i, start=date(2025, 6, 2), step_days=28),
+            "price": 50000.0 + 300 * i, "supply": 100.0, "vol30": 10.0,
+        })
+
+    weeks = [r["week"] for r in storage.get_metric_series(conn, xid)]
+    assert is_sufficient(weeks, longest_segment=False) is False, "旧口径应判死（含 2019 孤点）"
+    assert is_sufficient(weeks) is True, "新口径按最长段应判合格"
+
+    recompute(conn, xiaoqu_ids=[xid])
+    rows = storage.get_metric_series(conn, xid)
+    assert any(r["temperature"] is not None for r in rows), "近段数据充足，应有温度"
 
 
 def test_sufficient_but_no_usable_subscore_keeps_null_temperature(conn):
