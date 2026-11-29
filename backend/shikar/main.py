@@ -42,13 +42,19 @@ def repo_root() -> str:
     """返回仓库根目录的绝对路径（与当前工作目录无关）。"""
     return _REPO_ROOT
 
-#: Demo 每小区周数。
-_DEMO_WEEKS = 10
+#: Demo 每小区期数。需同时满足两条约束：
+#: * 数据充分性门槛（docs/04 §2.2）：≥3 期、跨度 ≥365 天、缺口 ≤365 天；
+#: * ``mom4`` 日历口径：相邻期次须相距 14–42 天（见 ``pipeline.MIN/MAX_MOM4_DAYS``）。
+#: 每 4 周（28 天）一期时，15 期跨度 392 天，两条约束都满足。
+_DEMO_WEEKS = 15
+
+#: Demo 相邻期次间隔天数（4 周），落在 ``mom4`` 的 14–42 天窗口内。
+_DEMO_STEP_DAYS = 28
 
 
 def _demo_week(i: int) -> str:
-    """Demo 第 ``i`` 期的 ISO 周（约 13 周一步，跨年以满足 ≥12 个月门槛）。"""
-    d = date(2025, 1, 6) + timedelta(days=13 * 7 * i)
+    """Demo 第 ``i`` 期的 ISO 周（每 4 周一步，15 期跨 392 天满足 ≥12 个月门槛）。"""
+    d = date(2025, 1, 6) + timedelta(days=_DEMO_STEP_DAYS * i)
     y, w, _ = d.isocalendar()
     return f"{y}-W{w:02d}"
 

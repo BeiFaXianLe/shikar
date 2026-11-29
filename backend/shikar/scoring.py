@@ -24,6 +24,9 @@ __all__ = [
     "detect_signals",
 ]
 
+# 分项名称（与 storage 列名、compute_temperature 的入参键一致）。
+_SUBSCORE_NAMES: tuple[str, ...] = ("mom4", "absorb", "bargain", "heat")
+
 # §6.3 默认温度权重（可在配置中覆盖）。
 DEFAULT_WEIGHTS: dict[str, float] = {
     "mom4": 0.40,
@@ -71,9 +74,11 @@ def percentile_normalize(value: float, history: Sequence[float]) -> float:
 
 
 def compute_temperature(
-    metrics: Mapping[str, float],
+    metrics: Mapping[str, float | None],
     weights: Mapping[str, float] | None = None,
-) -> float:
+    *,
+    renormalize: bool = False,
+) -> float | None:
     """按 PRD §6.3 加权求和计算 0–100 的温度值。
 
     公式（权重来源：PRD §6.3，可在配置中覆盖）::
@@ -87,12 +92,27 @@ def compute_temperature(
     数值的映射，其四项分项 ``n(mom4)`` / ``n(absorb)`` / ``n(bargain)`` /
     ``n(heat)`` 由调用方先经 :func:`percentile_normalize` 计算后以 0–100 的
     **已归一化值** 填入键 ``"mom4"`` / ``"absorb"`` / ``"bargain"`` /
-    ``"heat"``，本函数只做加权求和并裁剪到 ``[0, 100]``。缺失的分项按中性值
-    ``50.0`` 处理（与样本不足回退一致）。
+    ``"heat"``，本函数只做加权求和并裁剪到 ``[0, 100]``。
 
-    :param metrics: 归一化后的四项分项值（0–100）的映射。
+    **缺失分项的处理**（``renormalize`` 开关）：
+
+    * ``renormalize=False``（默认，向后兼容）：缺失分项按中性值 ``50.0``
+      参与加权——``bargain`` 缺失时贡献 ``0.20*(100-50)=10``，四项全缺时
+      结果为 ``50.0``。
+    * ``renormalize=True``：只对**非缺失**（值不为 ``None``）的分项求和，
+      并把权重按可用分项重新归一化（``w_i / Σw_available``）。某项缺失不再
+      把温度往中性 50 拽，温度仍能铺满 0–100。
+
+    为什么需要 ``renormalize``：生产数据长期只有 ``mom4`` 一项可用
+    （``vol30``/``bargain``/``heat`` 无数据源，``absorb`` 因此恒空）。按默认
+    口径温度恒等于 ``0.40*n(mom4) + 37.5``，实际全落在 50——看起来「有温度」
+    其实是编造的中性值。开启后温度 = ``n(mom4)``，至少有真实分布。
+
+    :param metrics: 归一化后的分项值（0–100）映射；``None`` 表示该分项缺失。
     :param weights: 可选权重覆盖，缺省用 :data:`DEFAULT_WEIGHTS`。
-    :return: 裁剪到 0–100 的温度。
+    :param renormalize: 是否按可用分项重新归一化权重，默认 ``False``。
+    :return: 裁剪到 0–100 的温度；``renormalize=True`` 且四项全缺时返回 ``None``
+        （表示「无数据」，区别于「中性 50」）。
     """
     w = dict(DEFAULT_WEIGHTS)
     if weights is not None:
@@ -101,23 +121,38 @@ def compute_temperature(
     if not metrics:
         return 50.0
 
-    def _norm(name: str) -> float:
-        # 取已归一化分项值，缺省按中性 50.0。
-        return float(metrics.get(name, 50.0))
+    if not renormalize:
+        def _norm(name: str) -> float:
+            # 取已归一化分项值，缺省按中性 50.0。
+            value = metrics.get(name)
+            return 50.0 if value is None else float(value)
 
-    n_mom4 = _norm("mom4")
-    n_absorb = _norm("absorb")
-    n_bargain = _norm("bargain")
-    n_heat = _norm("heat")
+        temperature = (
+            w["mom4"] * _norm("mom4")
+            + w["absorb"] * _norm("absorb")
+            + w["bargain"] * (100.0 - _norm("bargain"))
+            + w["heat"] * _norm("heat")
+        )
+        return max(0.0, min(100.0, temperature))
 
-    temperature = (
-        w["mom4"] * n_mom4
-        + w["absorb"] * n_absorb
-        + w["bargain"] * (100.0 - n_bargain)
-        + w["heat"] * n_heat
-    )
+    # renormalize=True：只聚合可用分项，权重按可用部分重新归一化。
+    # bargain 是「越低越热」，用 100-n 参与；其余直接用 n。
+    total_weight = 0.0
+    weighted_sum = 0.0
+    for name in _SUBSCORE_NAMES:
+        value = metrics.get(name)
+        if value is None:
+            continue
+        component = (100.0 - float(value)) if name == "bargain" else float(value)
+        total_weight += w[name]
+        weighted_sum += w[name] * component
 
-    return max(0.0, min(100.0, temperature))
+    if total_weight <= 0.0:
+        # 四项全缺：没有任何可依据的信息。返回 None 而不是 50——
+        # 50 是「中性」的意思，会被当成真实读数展示，等于编造（docs/45 P0-1）。
+        return None  # type: ignore[return-value]
+
+    return max(0.0, min(100.0, weighted_sum / total_weight))
 
 
 def classify_stage(temperature: float, mom4: float) -> str:

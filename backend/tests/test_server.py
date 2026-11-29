@@ -180,18 +180,18 @@ def test_no_web_root_keeps_old_404(no_web_server: dict) -> None:
 # seed_demo 测试
 # --------------------------------------------------------------------------- #
 def test_seed_demo_counts() -> None:
-    """``seed_demo`` 返回 6 小区、60 指标行，且库中行数一致。"""
+    """``seed_demo`` 返回 6 小区、90 指标行，且库中行数一致。"""
     conn = _threadsafe_conn()
     storage.init_db(conn)
     try:
         stats = seed_demo(conn)
-        assert stats == {"xiaoqu": 6, "metrics": 60}
+        assert stats == {"xiaoqu": 6, "metrics": 90}
         n_xiaoqu = conn.execute("SELECT COUNT(*) FROM xiaoqu").fetchone()[0]
         n_metric = conn.execute(
             "SELECT COUNT(*) FROM xiaoqu_metric_weekly"
         ).fetchone()[0]
         assert n_xiaoqu == 6
-        assert n_metric == 60
+        assert n_metric == 90
     finally:
         conn.close()
 
@@ -242,7 +242,7 @@ def test_seed_demo_idempotent() -> None:
         ).fetchone()[0]
         n_xiaoqu = conn.execute("SELECT COUNT(*) FROM xiaoqu").fetchone()[0]
         assert n_xiaoqu == 6
-        assert n_metric == 60
+        assert n_metric == 90
     finally:
         conn.close()
 

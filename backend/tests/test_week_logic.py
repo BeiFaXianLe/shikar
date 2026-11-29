@@ -111,10 +111,16 @@ def test_build_db_end_to_end_multi_week_csv(tmp_path, monkeypatch):
     header = "city,district,plate,xiaoqu_id,xiaoqu_name,week,price,supply,built_year,mom1_pct,source"
     (data / "history2019.csv").write_text(header + "\n", encoding="utf-8-sig")
 
-    # 跨度 ≥365 天、相邻缺口均 ≤365 天，且当期周为 2026-W47（满足 #36 门槛）
-    weeks = ["2025-W05", "2025-W22", "2026-W05", "2026-W47"]
+    # 周度 16 期（每 4 周一步）：既满足门槛（跨度 ≥365 天），
+    # 也落在 mom4 的 14–42 天窗口内，因此能真正算出温度。
+    start = datetime.date(2025, 6, 2)
+    weeks = []
+    for i in range(16):
+        d = start + datetime.timedelta(days=28 * i)
+        y, w, _ = d.isocalendar()
+        weeks.append(f"{y}-W{w:02d}")
     lines = [header]
-    for i, name in enumerate(["A小区", "B小区", "C小区"]):
+    for i, name in enumerate(["A小区", "B小区", "C小区", "D小区"]):
         for j, w in enumerate(weeks):
             lines.append(
                 f"北京,朝阳,望京,X{i},{name},{w},{50000 + i * 1000 + j * 500},10,2005,1.0,fang.com"
@@ -124,16 +130,17 @@ def test_build_db_end_to_end_multi_week_csv(tmp_path, monkeypatch):
     monkeypatch.setattr(build_db, "DATA", str(data))
     build_db.main()
 
+    last_week = weeks[-1]
     conn = sqlite3.connect(str(data / "shikar.db"))
     conn.row_factory = sqlite3.Row
     try:
         n = conn.execute("SELECT COUNT(*) FROM xiaoqu_metric_weekly").fetchone()[0]
-        assert n == 12, f"多周行被丢弃，只剩 {n} 行"
+        assert n == 64, f"多周行被丢弃，只剩 {n} 行"
         rows = conn.execute(
-            "SELECT temperature FROM xiaoqu_metric_weekly WHERE week = '2026-W47'"
+            "SELECT temperature FROM xiaoqu_metric_weekly WHERE week = ?", (last_week,)
         ).fetchall()
-        assert len(rows) == 3
-        assert all(r["temperature"] is not None for r in rows), "当期周温度为空"
+        assert len(rows) == 4
+        assert all(r["temperature"] is not None for r in rows), "末期温度为空"
     finally:
         conn.close()
 
@@ -143,8 +150,8 @@ def test_build_db_end_to_end_multi_week_csv(tmp_path, monkeypatch):
         ov = overview.compute_overview(ov_conn)
     finally:
         ov_conn.close()
-    assert ov["week"] == "2026-W47"
-    assert ov["cities"] and ov["cities"][0]["count"] == 3
+    assert ov["week"] == last_week
+    assert ov["cities"] and ov["cities"][0]["count"] == 4
     assert ov["cities"][0]["temperature"] is not None
 
 
@@ -189,17 +196,44 @@ def _rows2026(city="北京", xid="1", name="测试小区", week="2026-W46"):
     }]
 
 
-def _rows2019(city="北京", xid="9", name="测试小区", weeks=("2025-06", "2025-12", "2026-06")):
-    """同一小区多期历史。
+def _rows2019(city="北京", xid="9", name="测试小区",
+              weeks=("2025-06", "2025-12", "2026-06")):
+    """同一小区多期历史（季度粒度）。
 
-    期次需同时满足 sufficient() 的三条：≥3 期、跨度≥365 天、相邻缺口≤365 天。
-    2025-06 → 2026-11(W46) 跨度 533 天，各相邻缺口均 <365。
+    期次满足 sufficient() 的三条（≥3 期、跨度 ≥365 天、缺口 ≤365 天），
+    但**相邻期次相隔约半年，超出 mom4 的 14–42 天窗口**——因此温度应为
+    ``None``：门槛通过不代表有可算的分项。旧实现会在这种情况下编造 50，
+    现改为诚实置空（docs/45 P0-1）。
     """
     return [{
         "city": city, "district": "朝阳", "plate": "望京", "xiaoqu_id": xid,
         "xiaoqu_name": name, "week": w, "price": "50000", "source": "lianjia",
         "lng": "116.48", "lat": "39.99",
     } for w in weeks]
+
+
+def _rows_weekly(city="北京", xid="1", name="测试小区", weeks=16):
+    """同一小区的**周度**历史（每 4 周一期，跨度满足门槛且落在 mom4 窗口内）。
+
+    这是唯一能同时满足「门槛」与「mom4 日历窗口」的形态：每 4 周（28 天）
+    一期、共 16 期，跨度约 420 天，相邻期次 28 天 ∈ [14, 42]。
+
+    ``xid`` 默认与 :func:`_rows2026` 一致（同为「1」），使两者被视为**同一
+    小区**的历史与当期行，而不是两个各不足期数的小区。
+    """
+    start = datetime.date(2025, 6, 2)
+    out = []
+    for i in range(weeks):
+        d = start + datetime.timedelta(days=28 * i)
+        y, w, _ = d.isocalendar()
+        out.append({
+            "city": city, "district": "朝阳", "plate": "望京", "xiaoqu_id": xid,
+            "xiaoqu_name": name, "week": f"{y}-W{w:02d}",
+            # 价格单调上升，保证 mom4 > 0 且可区分。
+            "price": str(50000 + 500 * i), "source": "lianjia",
+            "lng": "116.48", "lat": "39.99",
+        })
+    return out
 
 
 def _run_main(monkeypatch, tmp_path, rows2026, rows2019):
@@ -222,40 +256,83 @@ def _run_main(monkeypatch, tmp_path, rows2026, rows2019):
         conn.close()
 
 
-def test_temperature_lands_only_on_derived_current_week(monkeypatch, tmp_path):
-    temps = _run_main(
-        monkeypatch, tmp_path,
-        _rows2026(week="2026-W46"), _rows2019(),
-    )
-    # 当期周由 2026 CSV 推导为 2026-W46，只有这一期允许有温度。
-    assert temps["2026-W46"] is not None
-    assert temps["2025-06"] is None
-    assert temps["2025-12"] is None
-    assert temps["2026-06"] is None
+def test_temperature_covers_all_sufficient_periods(monkeypatch, tmp_path):
+    """周度合格小区的**可算期次**都有温度（docs/26：合格即逐期给）。
+
+    旧实现只给「当期周」写温度，其余期次留空——这是 build_db 自身的实现偏差，
+    不是门槛口径。现统一走 pipeline.recompute，合格且有分项的期次都可算。
+
+    注意：温度是**同城同期跨小区**归一化（PRD §6.2），样本 <4 时回退中性 50。
+    这里只断言「有温度的行足够多」，区分度由多小区用例覆盖。
+    """
+    temps = _run_main(monkeypatch, tmp_path, _rows2026(week="2026-W46"), _rows_weekly())
+    # 周度序列每期都能匹配到 28 天前的基准，因此除首期外都应有温度。
+    non_null = [t for t in temps.values() if t is not None]
+    assert len(non_null) >= 10, temps
+
+
+def test_temperature_has_variance_with_multiple_communities(monkeypatch, tmp_path):
+    """同城多小区时温度有区分度（不再是清一色 50）。
+
+    这是 docs/45 P0-1 的验收：归一化改「同城同期跨小区」后，样本 ≥4 即能
+    分出高低。用 6 个价格涨幅各异的周度小区构造。
+    """
+    rows = []
+    for k in range(6):
+        start = datetime.date(2025, 6, 2)
+        for i in range(16):
+            d = start + datetime.timedelta(days=28 * i)
+            y, w, _ = d.isocalendar()
+            rows.append({
+                "city": "北京", "district": "朝阳", "plate": "望京",
+                "xiaoqu_id": f"V{k}", "xiaoqu_name": f"小区{k}",
+                "week": f"{y}-W{w:02d}",
+                # 每个小区涨幅不同：k=0 涨得最多，k=5 最慢。
+                "price": str(50000 + (6 - k) * 400 * i), "source": "lianjia",
+                "lng": "116.48", "lat": "39.99",
+            })
+
+    monkeypatch.setattr(build_db, "DATA", str(tmp_path))
+    monkeypatch.setattr(build_db, "read_csv", lambda name: rows if name == "fang_2026.csv" else [])
+    build_db.main()
+
+    conn = sqlite3.connect(str(tmp_path / "shikar.db"))
+    try:
+        temps = [r[0] for r in conn.execute(
+            "SELECT temperature FROM xiaoqu_metric_weekly WHERE temperature IS NOT NULL"
+        ).fetchall()]
+    finally:
+        conn.close()
+
+    assert len(temps) >= 20, f"温度行太少：{len(temps)}"
+    assert len(set(round(t, 1) for t in temps)) > 3, f"温度无区分度：{sorted(set(temps))}"
+
+
+def test_quarterly_data_yields_no_temperature(monkeypatch, tmp_path):
+    """季度粒度数据过门槛但算不出 mom4 → 温度为 None（不再编造 50）。
+
+    这是 docs/45 P0-1 的核心：门槛（3 期/365 天/缺口）与 mom4（28 天窗口）
+    是两道独立的闸，前者通过不代表有可算的分项。旧实现会在这种情形下
+    硬编码 50，看起来「有温度」其实是假的。
+    """
+    temps = _run_main(monkeypatch, tmp_path, _rows2026(week="2026-W46"), _rows2019())
+    assert all(t is None for t in temps.values()), f"季度数据不应有温度：{temps}"
 
 
 def test_temperature_follows_csv_week_instead_of_hardcoded_one(monkeypatch, tmp_path):
-    """CSV 换成 W47 后，温度必须落在 W47——这条会在硬编码复发时失败。"""
-    temps = _run_main(
-        monkeypatch, tmp_path,
-        _rows2026(week="2026-W47"), _rows2019(),
-    )
-    assert temps["2026-W47"] is not None
-    assert temps["2025-06"] is None
-    assert temps["2026-06"] is None
+    """CSV 换成 W47 后，W47 这一期必须在库——硬编码复发时会失败。"""
+    temps = _run_main(monkeypatch, tmp_path, _rows2026(week="2026-W47"), _rows_weekly())
+    assert "2026-W47" in temps, temps
 
 
 def test_whitespace_in_week_does_not_block_temperature(monkeypatch, tmp_path):
-    """week 带首尾空白时，推导值与入库值必须一致，否则温度静默丢失。"""
-    temps = _run_main(
-        monkeypatch, tmp_path,
-        _rows2026(week=" 2026-W46 "), _rows2019(),
-    )
-    assert temps["2026-W46"] is not None
+    """week 带首尾空白时，推导值与入库值必须一致，否则该期静默丢失。"""
+    temps = _run_main(monkeypatch, tmp_path, _rows2026(week=" 2026-W46 "), _rows_weekly())
+    assert "2026-W46" in temps, temps
 
 
 def test_build_db_uses_pipeline_gate():
-    """门槛只有一份实现：build_db 必须引用 pipeline.is_sufficient，不得自带副本。"""
+    """门槛与派生指标只有一份实现：build_db 必须调用 pipeline，不得自带副本。"""
     from shikar import pipeline
 
     assert build_db.pipeline is pipeline
@@ -264,54 +341,70 @@ def test_build_db_uses_pipeline_gate():
         src = fh.read()
     assert "def parse_week(" not in src, "build_db 又复制了一份周次解析"
     assert "def sufficient(" not in src, "build_db 又复制了一份充分性门槛"
-    assert "pipeline.is_sufficient(" in src
+    # 派生指标（mom4 / 温度 / 阶段）不再由 build_db 自己算，统一走 recompute；
+    # 这样「同城同期跨小区」归一化样本池才完整（PRD §6.2）。
+    assert "pipeline.recompute(" in src, "build_db 未调用 pipeline.recompute"
 
 
 def test_build_db_and_recompute_agree_on_same_data(monkeypatch, tmp_path):
-    """交叉对照：同一份数据，build_db 与 pipeline.recompute 的合格判定必须一致。
+    """交叉对照：同一份数据，build_db 与 pipeline.recompute 的判定必须一致。
 
-    只要有人把门槛拆成两份、或改了一处，这里就会红：先由 build_db 建库，
-    再用 recompute 在同一库上重算，判定（是否有温度）必须完全相同。
+    只要有人把门槛拆成两份、或改了一处，这里就会红：先由 build_db 建库
+    （内部已跑一次 recompute），再单独跑 recompute，两次数值必须完全相同。
+
+    用**周度**数据：季度数据虽然过门槛，但算不出 mom4（14–42 天窗口），
+    温度本就该是 None，用它做交叉对照看不出归一化是否一致。
     """
     import sqlite3
 
     from shikar import pipeline
 
-    def row(xid, name, week):
-        return {
-            "city": "北京", "district": "朝阳", "plate": "望京", "xiaoqu_id": xid,
-            "xiaoqu_name": name, "week": week, "price": "60000", "supply": "100",
-            "built_year": "2010", "mom1_pct": "1.0", "source": "fang.com",
-        }
-
-    rows2026 = [row("S1", "合格小区", w)
-                for w in ("2025-W05", "2025-W22", "2026-W05", "2026-W47")]
-    rows2026 += [row("S2", "不足小区", w) for w in ("2026-W05", "2026-W47")]
+    rows = []
+    for k in range(6):
+        start = datetime.date(2025, 6, 2)
+        for i in range(16):
+            d = start + datetime.timedelta(days=28 * i)
+            y, w, _ = d.isocalendar()
+            rows.append({
+                "city": "北京", "district": "朝阳", "plate": "望京",
+                "xiaoqu_id": f"S{k}", "xiaoqu_name": f"合格小区{k}",
+                "week": f"{y}-W{w:02d}",
+                "price": str(60000 + (6 - k) * 300 * i), "supply": "100",
+                "built_year": "2010", "mom1_pct": "1.0", "source": "fang.com",
+            })
+    # 不足小区：只有 2 期，过不了门槛。
+    rows += [{
+        "city": "北京", "district": "朝阳", "plate": "望京", "xiaoqu_id": "S9",
+        "xiaoqu_name": "不足小区", "week": w, "price": "60000", "supply": "100",
+        "built_year": "2010", "mom1_pct": "1.0", "source": "fang.com",
+    } for w in ("2026-W45", "2026-W47")]
 
     monkeypatch.setattr(build_db, "DATA", str(tmp_path))
     monkeypatch.setattr(
         build_db, "read_csv",
-        lambda name: rows2026 if name == "fang_2026.csv" else [],
+        lambda name: rows if name == "fang_2026.csv" else [],
     )
     build_db.main()
 
     conn = sqlite3.connect(str(tmp_path / "shikar.db"))
     conn.row_factory = sqlite3.Row
     try:
-        def verdicts():
-            per: dict[str, list] = {}
-            for r in conn.execute(
-                "SELECT xiaoqu_id, temperature FROM xiaoqu_metric_weekly"
-            ):
-                per.setdefault(r["xiaoqu_id"], []).append(r["temperature"])
-            return {k: any(t is not None for t in v) for k, v in per.items()}
+        def snapshot():
+            return [
+                (r["xiaoqu_id"], r["week"], r["mom4"], r["temperature"], r["stage"])
+                for r in conn.execute(
+                    "SELECT xiaoqu_id, week, mom4, temperature, stage "
+                    "FROM xiaoqu_metric_weekly ORDER BY xiaoqu_id, week"
+                )
+            ]
 
-        before = verdicts()
-        assert before == {"北京|S1": True, "北京|S2": False}, before
+        before = snapshot()
+        assert any(t is not None for _, _, _, t, _ in before), "周度数据应能算出温度"
+        assert all(t is None for xid, _, _, t, _ in before if xid == "北京|S9"), "不足小区不应有温度"
 
         pipeline.recompute(conn)
-        after = verdicts()
-        assert after == before, f"recompute 与 build_db 判定不一致：build_db={before} recompute={after}"
+        after = snapshot()
+        assert after == before, "recompute 与 build_db 产出的派生指标不一致"
     finally:
         conn.close()
 
@@ -320,18 +413,27 @@ def test_cross_check_detects_divergent_thresholds(monkeypatch, tmp_path):
     """交叉对照的灵敏度：同一库上把 recompute 的门槛调严，判定必须翻转。
 
     这不是产品行为，而是证明「两条路径一旦参数分叉，交叉对照能抓到」。
-    数据为 3 期、跨度 378 天：默认门槛（≥3 期）合格；recompute 传 min_periods=4
-    后应变为不合格，于是「build_db 有温度 / recompute 无温度」的分叉会被暴露。
+    数据为周度 16 期：默认门槛（≥3 期）合格且有温度；recompute 传
+    ``min_periods=99`` 后应变为不合格，于是分叉会被暴露。
     """
     import sqlite3
 
     from shikar import pipeline
 
-    rows = [{
-        "city": "北京", "district": "朝阳", "plate": "望京", "xiaoqu_id": "T1",
-        "xiaoqu_name": "三期小区", "week": w, "price": "60000", "supply": "100",
-        "built_year": "2010", "mom1_pct": "1.0", "source": "fang.com",
-    } for w in ("2025-W05", "2025-W30", "2026-W07")]
+    start = datetime.date(2025, 6, 2)
+    rows = []
+    # 需 ≥4 个同城小区，否则「同城同期」归一化样本不足、回退中性 50（PRD §6.2）。
+    for k in range(4):
+        for i in range(16):
+            d = start + datetime.timedelta(days=28 * i)
+            y, w, _ = d.isocalendar()
+            rows.append({
+                "city": "北京", "district": "朝阳", "plate": "望京",
+                "xiaoqu_id": f"T{k}", "xiaoqu_name": f"周度小区{k}",
+                "week": f"{y}-W{w:02d}",
+                "price": str(60000 + (4 - k) * 400 * i), "supply": "100",
+                "built_year": "2010", "mom1_pct": "1.0", "source": "fang.com",
+            })
 
     monkeypatch.setattr(build_db, "DATA", str(tmp_path))
     monkeypatch.setattr(
@@ -348,8 +450,8 @@ def test_cross_check_detects_divergent_thresholds(monkeypatch, tmp_path):
                 "SELECT COUNT(*) FROM xiaoqu_metric_weekly WHERE temperature IS NOT NULL"
             ).fetchone()[0] > 0
 
-        assert has_temp() is True, "默认门槛下 3 期/378 天应合格"
-        pipeline.recompute(conn, min_periods=4)
+        assert has_temp() is True, "默认门槛下 16 期周度数据应合格"
+        pipeline.recompute(conn, min_periods=99)
         assert has_temp() is False, "更严门槛下应判不合格；交叉对照未能发现分叉"
     finally:
         conn.close()

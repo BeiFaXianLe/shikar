@@ -12,7 +12,7 @@ import csv, os, sqlite3, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "backend"))
-from shikar import pipeline, storage, scoring  # noqa: E402
+from shikar import pipeline, storage  # noqa: E402
 
 DATA = os.path.join(ROOT, "data")
 
@@ -219,17 +219,11 @@ def main():
             add_xq(xid, city, r["district"], r.get("plate") or None, name, lng=lng, lat=lat)
         metrics.append((xid, (r["week"] or "").strip(), to_float(r["price"]), None, None))
 
-    # —— 数据充足度：统一使用 shikar.pipeline.is_sufficient（docs/04 §2.2）——
-    # 门槛只保留一份实现：build_db 与 pipeline.recompute 共用，避免两条写入路径漂移。
-    # 任一不满足（<3 期 / 跨度 <365 天 / 缺口 >365 天）→ 不写温度与阶段。
-    weeks_by = {}
-    for xid, week, price, supply, mom in metrics:
-        weeks_by.setdefault(xid, set()).add(week)
-
-    city_mom = {}
-    for xid, week, price, supply, mom in metrics:
-        if pipeline.is_sufficient(weeks_by.get(xid, set())) and mom is not None:
-            city_mom.setdefault(xiaoqu[xid]["city"], []).append(mom)
+    # —— 派生指标一律不在此计算 ——
+    # 旧实现只在「当期周」写温度，且把 absorb/bargain/heat 硬编码为 50、把平台
+    # mom1_pct 直接塞进 mom4，导致温度恒为 50 且口径与 pipeline 漂移（docs/45）。
+    # 现改为：build_db 只写原始读数，mom4/温度/阶段全部交给 pipeline.recompute
+    # 统一计算——它需要「同城同期跨小区」样本池（PRD §6.2），单遍写入时算不准。
 
     db = os.path.join(DATA, "shikar.db")
     # POI 数据没有外部 CSV 来源（由 build_poi.py / osm_poi.py / fetch_hsr.py 采集入库），
@@ -255,21 +249,30 @@ def main():
         for m in xiaoqu.values():
             storage.upsert_xiaoqu(conn, m)
 
-        n_metric = 0; n_temp = 0
+        n_metric = 0
+        # 只写原始读数与平台给的近月环比；派生指标（mom4/温度/阶段）**一律留空**，
+        # 由随后的 pipeline.recompute 统一计算。理由：
+        #   1. 旧实现只在「当期周」写温度、且把 absorb/bargain/heat 硬编码为 50，
+        #      与 pipeline 的口径不一致，导致两条写入路径漂移（docs/45 P0-1）；
+        #   2. 温度需要「同城同期跨小区」样本池（PRD §6.2），build_db 单遍写入
+        #      时样本尚未齐备，算不准；
+        #   3. 平台 mom1_pct 的语义（平台口径的月度环比）与 mom4（28 天价格动量）
+        #      不同，不能直接塞进 mom4 列冒充——那正是旧实现被覆盖前的错误。
         for xid, week, price, supply, mom in metrics:
-            temp = None; stage = None
-            if pipeline.is_sufficient(weeks_by.get(xid, set())) and current_week is not None and week == current_week:
-                n_mom = 50.0 if mom is None else scoring.percentile_normalize(mom, city_mom.get(xiaoqu[xid]["city"], []))
-                temp = scoring.compute_temperature({"mom4": n_mom, "absorb": 50.0, "bargain": 50.0, "heat": 50.0})
-                stage = scoring.classify_stage(temp, mom if mom is not None else 0.0)
-                n_temp += 1
             storage.upsert_metric(conn, {
                 "xiaoqu_id": xid, "week": week, "price": price, "supply": supply,
                 "vol30": None, "bargain": None, "heat": None,
-                "mom4": mom, "mom13": None, "absorb": None,
-                "temperature": temp, "stage": stage,
+                "mom4": None, "mom13": None, "absorb": None,
+                "temperature": None, "stage": None,
             })
             n_metric += 1
+
+        # 派生指标统一走 pipeline.recompute：门槛与归一化只有一份实现，
+        # build_db 与 recompute_metrics.py 产出必然一致（不再有两条写入路径）。
+        pipeline.recompute(conn)
+        n_temp = conn.execute(
+            "SELECT COUNT(*) FROM xiaoqu_metric_weekly WHERE temperature IS NOT NULL"
+        ).fetchone()[0]
 
         n_poi, n_rel, n_extra = restore_poi(conn, saved_poi, saved_rel, saved_extra)
         conn.commit()

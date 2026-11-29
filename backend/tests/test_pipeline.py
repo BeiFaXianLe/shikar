@@ -26,7 +26,11 @@ VALID_STAGES = {"冰点", "回暖", "温和", "升温", "过热", "降温", "下
 
 
 def _week_at(i: int, start: date = date(2024, 1, 1), step_days: int = 91) -> str:
-    """第 ``i`` 期（默认从 2024-01-01 每 91 天一期），用于构造跨年序列。"""
+    """第 ``i`` 期（默认从 2024-01-01 每 91 天一期），用于构造跨年序列。
+
+    ``step_days=28`` 时即「每 4 周一期」，用于验证 ``mom4`` 的日历口径
+    （基准期须落在 14–42 天窗口内）。
+    """
     d = start + timedelta(days=step_days * i)
     y, w, _ = d.isocalendar()
     return f"{y}-W{w:02d}"
@@ -51,11 +55,15 @@ def _make_records(
     base_price: float = 50000.0,
     step: float = 1000.0,
     xiaoqu_id: str = "",
+    step_days: int = 91,
 ) -> list[MetricRecord]:
-    """构造 ``weeks`` 期的线性价格记录（跨年、约 13 周一步长）。
+    """构造 ``weeks`` 期的线性价格记录（跨年、默认约 13 周一步长）。
 
     期次必须跨 ≥12 个月，否则按 docs/04 §2.2 会被判为「数据不足」，
-    温度/阶段一律为 None；``mom4`` 仍按索引 ``i-4`` 推导，数值断言不变。
+    温度/阶段一律为 None。
+
+    ``step_days=28`` 时每期相隔 4 周，用于验证 ``mom4`` 的日历口径
+    （基准期须落在 14–42 天窗口内，取最接近 28 天的一期）。
     """
     records: list[MetricRecord] = []
     for i in range(weeks):
@@ -66,7 +74,7 @@ def _make_records(
                 plate="板块",
                 xiaoqu_id=xiaoqu_id,
                 xiaoqu_name=name,
-                week=_week_at(i),
+                week=_week_at(i, step_days=step_days),
                 price=base_price + step * i,
                 supply=100 + i,
                 vol30=10 + i,
@@ -93,19 +101,45 @@ def test_ingest_counts(conn):
 
 
 def test_mom4_correct_linear_price(conn):
-    """线性价格下 mom4 应等于 price_t / price_{t-4} - 1。"""
+    """每 4 周一期时，mom4 = price_t / price_{t-4周} - 1（日历口径）。"""
     base, step = 50000.0, 1000.0
-    records = _make_records("北京", "朝阳", "望京A", weeks=8, base_price=base, step=step)
+    # step_days=28：每期相隔 4 周，落在 mom4 的 14–42 天窗口内。
+    records = _make_records(
+        "北京", "朝阳", "望京A", weeks=8, base_price=base, step=step, step_days=28
+    )
     ingest(conn, records)
 
     series = storage.get_metric_series(conn, "北京|朝阳|望京A")
-    # 前 4 条记录（索引 0..3）不足 4 条历史，mom4 应为 None。
-    for i in range(4):
-        assert series[i]["mom4"] is None
+    # 第 0 期前面没有相隔 4 周的基准期，mom4 应为 None。
+    assert series[0]["mom4"] is None
 
-    for i in range(4, 8):
-        expected = (base + step * i) / (base + step * (i - 4)) - 1.0
+    for i in range(1, 8):
+        expected = (base + step * i) / (base + step * (i - 1)) - 1.0
         assert series[i]["mom4"] == pytest.approx(expected)
+
+
+def test_mom4_is_none_when_periods_too_far_apart(conn):
+    """期次间隔超出 42 天窗口时，mom4 为 None（不拿数月前的价格冒充 4 周动量）。"""
+    # 默认 step_days=91：相邻期次相差约 13 周，远超 42 天窗口。
+    records = _make_records("北京", "朝阳", "望京B", weeks=8)
+    ingest(conn, records)
+
+    series = storage.get_metric_series(conn, "北京|朝阳|望京B")
+    assert all(r["mom4"] is None for r in series)
+
+
+def test_mom4_none_for_2019_to_2026_gap(conn):
+    """2019-02 与 2026-W48 这类跨年孤立点，mom4 必须为 None（不是 -0.39 之类荒谬值）。"""
+    records = [
+        MetricRecord(city="北京", district="西城", plate="板块", xiaoqu_id="北京|西城|跨年G",
+                     xiaoqu_name="跨年G", week="2019-02", price=70000.0),
+        MetricRecord(city="北京", district="西城", plate="板块", xiaoqu_id="北京|西城|跨年G",
+                     xiaoqu_name="跨年G", week="2026-W48", price=50000.0),
+    ]
+    ingest(conn, records)
+
+    series = storage.get_metric_series(conn, "北京|西城|跨年G")
+    assert all(r["mom4"] is None for r in series)
 
 
 def test_temperature_range_and_stage(conn):
@@ -169,7 +203,7 @@ def test_three_periods_short_span_insufficient(conn):
 
 
 def test_gap_larger_than_one_year_insufficient(conn):
-    """3 期、首末跨度够，但中间缺口 >365 天 → 不足。"""
+    """3 期、首末跨度够，但中间缺口 >365 天 → 不足（最长段也只有 2 期）。"""
     storage.upsert_xiaoqu(conn, {"id": "北京|西城|大缺口D", "city": "北京",
                                  "district": "西城", "name": "大缺口D"})
     weeks = ["2023-W01", "2024-W30", "2026-W30"]
@@ -179,6 +213,50 @@ def test_gap_larger_than_one_year_insufficient(conn):
         })
     recompute(conn, xiaoqu_ids=["北京|西城|大缺口D"])
     assert all(r["temperature"] is None for r in storage.get_metric_series(conn, "北京|西城|大缺口D"))
+
+
+def test_isolated_2019_point_does_not_poison_recent_segment(conn):
+    """2019 孤点 + 近一年连续期次：按最长连续段判定，应合格（docs/45 P1-3）。
+
+    旧行为：2019-02 到 2025-11 之间 6.75 年的缺口 >365 天 → 整条序列判死，
+    该小区温度被置空——尽管它最近一年的数据完全充足。实测有 15 个小区被这样误杀。
+    """
+    xid = "北京|西城|孤点F"
+    storage.upsert_xiaoqu(conn, {"id": xid, "city": "北京", "district": "西城", "name": "孤点F"})
+    # 2019 孤点 + 近一年每 28 天一期（共 15 期，跨度 392 天）。
+    storage.upsert_metric(conn, {"xiaoqu_id": xid, "week": "2019-02", "price": 70000.0})
+    for i in range(15):
+        storage.upsert_metric(conn, {
+            "xiaoqu_id": xid, "week": _week_at(i, start=date(2025, 6, 2), step_days=28),
+            "price": 50000.0 + 300 * i, "supply": 100.0, "vol30": 10.0,
+        })
+
+    from shikar.pipeline import is_sufficient
+    weeks = [r["week"] for r in storage.get_metric_series(conn, xid)]
+    assert is_sufficient(weeks, longest_segment=False) is False, "旧口径应判死（含 2019 孤点）"
+    assert is_sufficient(weeks) is True, "新口径按最长段应判合格"
+
+    recompute(conn, xiaoqu_ids=[xid])
+    rows = storage.get_metric_series(conn, xid)
+    assert any(r["temperature"] is not None for r in rows), "近段数据充足，应有温度"
+
+
+def test_no_fabricated_neutral_temperature(conn):
+    """四项分项全缺时温度必须为 None，不得编造 50（docs/45 P0-1）。
+
+    构造：期次满足门槛，但相邻间隔 200 天（超出 mom4 的 14–42 天窗口），
+    且 vol30/bargain/heat 全为空 → 没有任何可算分项 → 温度应为 None。
+    """
+    xid = "北京|西城|无分项H"
+    storage.upsert_xiaoqu(conn, {"id": xid, "city": "北京", "district": "西城", "name": "无分项H"})
+    for i in range(3):
+        storage.upsert_metric(conn, {
+            "xiaoqu_id": xid, "week": _week_at(i, step_days=200), "price": 50000.0 + i * 500,
+        })
+    recompute(conn, xiaoqu_ids=[xid])
+    rows = storage.get_metric_series(conn, xid)
+    assert all(r["temperature"] is None for r in rows), "无可用分项时不得给出 50"
+    assert all(r["stage"] is None for r in rows)
 
 
 def test_sufficient_community_keeps_temperature(conn):
@@ -250,10 +328,12 @@ def test_ingest_idempotent(conn):
 
 
 def test_two_xiaoqu_independent(conn):
-    """两个小区数据互不影响（各自的 mom4 / 归一化独立）。"""
-    # 小区 A：价格上升；小区 B：价格下降。
-    a = _make_records("北京", "朝阳", "望京A", weeks=8, base_price=50000.0, step=1000.0)
-    b = _make_records("天津", "和平", "和平C", weeks=8, base_price=30000.0, step=-500.0)
+    """两个小区数据互不影响（各自的 mom4 独立；归一化按同城，跨城互不干扰）。"""
+    # 小区 A：价格上升；小区 B：价格下降。每 4 周一期以适配 mom4 日历口径。
+    a = _make_records("北京", "朝阳", "望京A", weeks=8, base_price=50000.0, step=1000.0,
+                      step_days=28)
+    b = _make_records("天津", "和平", "和平C", weeks=8, base_price=30000.0, step=-500.0,
+                      step_days=28)
     ingest(conn, a + b)
 
     assert len(storage.list_xiaoqu(conn)) == 2
@@ -266,7 +346,7 @@ def test_two_xiaoqu_independent(conn):
     assert sa[-1]["mom4"] > 0
     assert sb[-1]["mom4"] < 0
 
-    # 归一化以各自小区自身历史为样本：A 的 mom4 归一化与 B 独立。
+    # 归一化按城市分组：A 在北京、B 在天津，互不干扰。
     # 只重算 A，B 的派生值不应改变。
     before_b = [(r["week"], r["mom4"], r["temperature"], r["stage"]) for r in sb]
     recompute(conn, xiaoqu_ids=["北京|朝阳|望京A"])

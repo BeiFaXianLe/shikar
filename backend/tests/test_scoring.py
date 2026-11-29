@@ -109,6 +109,60 @@ class TestComputeTemperature:
         assert compute_temperature({"mom4": 100.0}) == pytest.approx(70.0)
 
 
+class TestComputeTemperatureRenormalize:
+    """``renormalize=True``：只按可用分项加权，缺失项不再把温度拽向 50。
+
+    生产数据长期只有 mom4 一项可用（vol30/bargain/heat 无数据源）。旧口径下
+    温度恒等于 ``0.40*n(mom4) + 37.5``，实际全落在 50——看起来有温度，其实是
+    编造的中性值（docs/45 P0-1）。
+    """
+
+    def test_only_mom4_spans_full_range(self):
+        assert compute_temperature(
+            {"mom4": 0.0, "absorb": None, "bargain": None, "heat": None},
+            renormalize=True,
+        ) == pytest.approx(0.0)
+        assert compute_temperature(
+            {"mom4": 100.0, "absorb": None, "bargain": None, "heat": None},
+            renormalize=True,
+        ) == pytest.approx(100.0)
+
+    def test_old_behavior_would_collapse_to_fifty(self):
+        # 对照：同样输入按旧口径（缺失填 50）只能得到 37.5~77.5，实际多为 50。
+        old = compute_temperature({"mom4": 100.0}, renormalize=False)
+        assert old == pytest.approx(70.0)
+        new = compute_temperature(
+            {"mom4": 100.0, "absorb": None, "bargain": None, "heat": None},
+            renormalize=True,
+        )
+        assert new == pytest.approx(100.0)
+
+    def test_all_missing_returns_none_not_fifty(self):
+        # 四项全缺：没有可依据的信息，返回 None（无数据），而不是编造 50。
+        assert compute_temperature(
+            {"mom4": None, "absorb": None, "bargain": None, "heat": None},
+            renormalize=True,
+        ) is None
+
+    def test_partial_components_renormalize_weights(self):
+        # mom4=80(w=.40) + absorb=60(w=.25)：加权 (32+15)/0.65 = 72.31
+        assert compute_temperature(
+            {"mom4": 80.0, "absorb": 60.0, "bargain": None, "heat": None},
+            renormalize=True,
+        ) == pytest.approx((0.40 * 80 + 0.25 * 60) / 0.65)
+
+    def test_bargain_still_inverts_when_renormalizing(self):
+        low = compute_temperature(
+            {"mom4": None, "absorb": None, "bargain": 0.0, "heat": None},
+            renormalize=True,
+        )
+        high = compute_temperature(
+            {"mom4": None, "absorb": None, "bargain": 100.0, "heat": None},
+            renormalize=True,
+        )
+        assert low > high
+
+
 # --------------------------------------------------------------------------- #
 # classify_stage —— 边界 25 / 55 / 80 两侧 + mom4 符号
 # --------------------------------------------------------------------------- #

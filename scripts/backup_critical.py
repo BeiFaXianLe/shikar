@@ -148,13 +148,24 @@ def cmd_backup(args):
     for t, n in table_counts.items():
         print("    %-32s %d 行" % (t, n))
 
+    # 缺失的不可再生文件必须显式告警并以非零码退出（docs/45 P3-2）。
+    # 旧实现只记 None 就继续，照样生成 tar.gz 并推送——备份「成功」了，
+    # 里面却没有最珍贵的那份数据。调用方（refresh.sh）据此判断是否告警。
+    missing = [rel for rel, sz in file_stats.items() if sz is None]
+    if missing:
+        print("  !! 警告：以下不可再生文件缺失，本次备份不完整：", file=sys.stderr)
+        for rel in missing:
+            print("       %s" % rel, file=sys.stderr)
+        print("     请先从私有备份仓库取回，再重跑本脚本。", file=sys.stderr)
+
     # 轮转：只保留最近 keep 份
     files = sorted(glob.glob(os.path.join(out_dir, "critical-*.tar.gz")))
     if args.keep > 0 and len(files) > args.keep:
         for old in files[: len(files) - args.keep]:
             os.remove(old)
             print("  删除旧备份: %s" % os.path.basename(old))
-    return path
+    # 有缺失文件时返回非零码（main() 据此 sys.exit），调用方可据此告警。
+    return 1 if missing else 0
 
 
 def cmd_restore(args):
@@ -242,7 +253,11 @@ def main(argv=None):
     ls.set_defaults(func=cmd_list)
 
     args = ap.parse_args(argv)
-    args.func(args)
+    rc = args.func(args)
+    # cmd_backup 在有不可再生文件缺失时返回非零码，让调用方（refresh.sh / CI）
+    # 能据此告警，而不是把「不完整的备份」当成功（docs/45 P3-2）。
+    if rc:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":
