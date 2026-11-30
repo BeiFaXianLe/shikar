@@ -45,3 +45,7 @@ data/fang_preview_all.csv
 
 # 历史遗留的固定名/日期备份（old 时代的整库快照，非构建产物）
 data/*.bak-*
+
+# 人工改动前的整库手工留底（如 shikar.db.before-temp-fix-YYYYmmdd_HHMMSS）：
+# 与 fullbak / prev 同属构建产物，不进版本库
+data/shikar.db.before-*
