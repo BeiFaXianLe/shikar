@@ -74,22 +74,59 @@ def _parse_week(week: object) -> Optional[date]:
     return None
 
 
+def _longest_continuous_segment(
+    dates: Sequence[date],
+    max_gap_days: int = MAX_GAP_DAYS,
+) -> list[date]:
+    """把升序期次按「相邻缺口 > ``max_gap_days``」切成连续段，返回最长的一段。
+
+    用途：2019-02 与 2025-11 之间隔了 6.75 年，若按整条序列判缺口，该小区会因
+    这个孤立点被判「数据不足」——而它 2025-11 之后的期次其实连续且充足
+    （docs/45 P1-3）。按最长连续段判定，才反映「最近这段可用数据」的真实质量。
+
+    :param dates: 升序去重的期次日期。
+    :param max_gap_days: 相邻期次允许的最大缺口（天），超过即切段。
+    :return: 最长连续段的日期列表（空输入返回空列表）。
+    """
+    if not dates:
+        return []
+    segments: list[list[date]] = []
+    current: list[date] = [dates[0]]
+    for d in dates[1:]:
+        if (d - current[-1]).days <= max_gap_days:
+            current.append(d)
+        else:
+            segments.append(current)
+            current = [d]
+    segments.append(current)
+    return max(segments, key=len)
+
+
 def is_sufficient(
     weeks: Iterable[object],
     *,
     min_periods: int = MIN_PERIODS,
     min_span_days: int = MIN_SPAN_DAYS,
     max_gap_days: int = MAX_GAP_DAYS,
+    longest_segment: bool = True,
 ) -> bool:
     """判断某小区的期次是否足以给出温度/阶段（docs/04 §2.2）。
+
+    ``longest_segment=True``（默认）时，先在「相邻缺口 > ``max_gap_days``」处把期次
+    切成连续段，再对**最长的一段**应用三条门槛：跨年的孤立点（如 2019-02 与 2026
+    之间隔 6.75 年）只把序列切成两段，不再把整条序列判死（docs/45 P1-3）。
+    ``False`` 时退回旧行为（对整条序列判缺口），保留给对照与回滚。
 
     :param weeks: 该小区的期次集合（``YYYY-Www`` / ``YYYY-MM``，可重复、可非法）。
     :param min_periods: 最少期数。
     :param min_span_days: 首末期次的最小跨度（天）。
     :param max_gap_days: 相邻期次允许的最大缺口（天）。
+    :param longest_segment: 是否按最长连续段判定，默认 ``True``。
     :return: 三条门槛全部满足时为 ``True``。
     """
     dates = sorted({d for d in (_parse_week(w) for w in weeks) if d is not None})
+    if longest_segment:
+        dates = _longest_continuous_segment(dates, max_gap_days)
     if len(dates) < min_periods:
         return False
     if (dates[-1] - dates[0]).days < min_span_days:
