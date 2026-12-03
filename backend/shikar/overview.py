@@ -26,9 +26,11 @@
     且**只包含 ``mom4`` 非空的行**；
   * ``readings``：**读数层**。门槛不达标的小区不给温度与趋势，但它们的真实价格
     不该跟着一起丢掉（docs/04 §0.4「不足则只给读数」），因此单独统计：
-    ``with_price``（有价格读数的小区数）、``total``（同上级）、
-    ``median_price``（各小区最新一期价格的中位数）、``with_mom``（可算环比的小区数）、
-    ``median_mom``（环比中位数，与 ``mom4`` 同口径：分数，-0.12 即 -12%）；
+    ``with_price``（有任意价格读数的小区数）、``with_current_price``（其中价格属于
+    全库最新一期的小区数）、``total``（同上级）、``current_period``（全库最新一期）、
+    ``median_price``（**仅当期价**的中位数，历史价不混入）、``with_mom``（当期可算
+    环比的小区数）、``median_mom``（当期环比中位数，与 ``mom4`` 同口径：分数，
+    -0.12 即 -12%）；
 * ``cities`` 按 city 名称升序排列。
 
 可选过滤（向后兼容）：
@@ -91,6 +93,18 @@ def _latest_priced_row(series: list[dict]) -> Optional[dict]:
         if row.get("price") is not None:
             return row
     return None
+
+
+def _current_period(conn: sqlite3.Connection) -> Optional[str]:
+    """取全库最新一期 ``week``（与目录 ``price_is_current`` 同一口径）。
+
+    首页读数层的「最新价中位数」只能统计这一期的价格：2019 历史快照与 2026
+    当期快照混算，会把 2019 价当成最新价（T-76 F-76-2）。
+    """
+    row = conn.execute(
+        "SELECT MAX(week) AS w FROM xiaoqu_metric_weekly"
+    ).fetchone()
+    return row["w"] if row is not None else None
 
 
 def _median_or_none(values: list[float], digits: int = 1) -> Optional[float]:
@@ -175,10 +189,13 @@ def compute_overview(
     :return: 形如 ``{"week": <str|None>, "cities": [...]}`` 的字典；城市项含
         ``temperature`` / ``count`` / ``total`` / ``insufficient`` /
         ``insufficient_ratio`` 与四类榜单；另有 ``readings`` 读数层
-        （``with_price`` / ``total`` / ``median_price`` / ``with_mom`` / ``median_mom``）。
+        （``with_price`` / ``with_current_price`` / ``total`` / ``current_period`` /
+        ``median_price`` / ``with_mom`` / ``median_mom``，价格与环比均只取当期）。
         空库或过滤后无数据时返回 ``{"week": None, "cities": []}``。
     """
     xiaoqu_list = storage.list_xiaoqu(conn, city=city, district=district)
+    # 全库最新一期：读数层只把它当作「当期价」，其余期次一律视为历史价。
+    current_period = _current_period(conn)
 
     # city -> 合格（temperature 非空）小区的榜单条目；另有总数与不足数。
     grouped: dict[str, list[dict]] = {}
@@ -219,10 +236,16 @@ def compute_overview(
         # 读数层：无论温度是否达标，只要有价格就读数（docs/04 §0.4）。
         priced = _latest_priced_row(series)
         if priced is not None:
-            rstat = reading_stats.setdefault(city_name, {"prices": [], "moms": []})
+            rstat = reading_stats.setdefault(
+                city_name,
+                {"prices": [], "current_prices": [], "current_moms": []},
+            )
             rstat["prices"].append(priced["price"])
-            if priced.get("mom4") is not None:
-                rstat["moms"].append(priced["mom4"])
+            # 只有「全库最新一期」的价格/环比进入当期口径；2019 历史价不混入。
+            if current_period is not None and priced.get("week") == current_period:
+                rstat["current_prices"].append(priced["price"])
+                if priced.get("mom4") is not None:
+                    rstat["current_moms"].append(priced["mom4"])
 
         idx = _latest_index(series)
         if idx is None:
@@ -262,14 +285,19 @@ def compute_overview(
         delta_sums = dst["sums"]
         delta_missing = dst["missing"]
         # 读数层：不足小区也给读数，因此与「合格小区」分开统计。
-        rst = reading_stats.get(city_name, {"prices": [], "moms": []})
+        # with_price = 有任意价格读数的小区数（含历史价）；中位数/环比只取当期价。
+        rst = reading_stats.get(
+            city_name, {"prices": [], "current_prices": [], "current_moms": []}
+        )
         readings_out = {
             "with_price": len(rst["prices"]),
+            "with_current_price": len(rst["current_prices"]),
             "total": total,
-            "median_price": _median_or_none(rst["prices"]),
-            "with_mom": len(rst["moms"]),
+            "current_period": current_period,
+            "median_price": _median_or_none(rst["current_prices"]),
+            "with_mom": len(rst["current_moms"]),
             # mom4 与 api 其余字段同样口径：分数（-0.12 即 -12%），前端乘 100 展示
-            "median_mom": _median_or_none(rst["moms"], digits=4),
+            "median_mom": _median_or_none(rst["current_moms"], digits=4),
         }
         districts_out = []
         for district_name, dstat in district_stats.get(city_name, {}).items():

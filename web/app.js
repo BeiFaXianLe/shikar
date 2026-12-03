@@ -609,23 +609,38 @@
       var readings = data.readings;
       if (readings && Number(readings.with_price) > 0) {
         var rparts = [];
-        rparts.push(
-          "样本 " + readings.with_price + "/" +
-          (readings.total || readings.with_price) + " 个小区"
-        );
-        if (readings.median_price !== null && readings.median_price !== undefined) {
-          rparts.push("最新价中位数 " + fmtNum(readings.median_price, 0) + " 元/㎡");
-        }
-        if (
-          Number(readings.with_mom) > 0 &&
-          readings.median_mom !== null && readings.median_mom !== undefined
-        ) {
-          rparts.push(
-            "环比中位数 " + fmtSigned(Number(readings.median_mom) * 100, 2) +
-            "%（" + readings.with_mom + " 个小区可比）"
-          );
+        var totalN = readings.total || readings.with_price;
+        var curN = Number(readings.with_current_price || 0);
+        var periodTxt = readings.current_period
+          ? "（" + readings.current_period + "）"
+          : "";
+        if (curN > 0) {
+          rparts.push("当期" + periodTxt + "样本 " + curN + "/" + totalN + " 个小区");
+          if (readings.median_price !== null && readings.median_price !== undefined) {
+            rparts.push("当期价中位数 " + fmtNum(readings.median_price, 0) + " 元/㎡");
+          }
+          if (
+            Number(readings.with_mom) > 0 &&
+            readings.median_mom !== null && readings.median_mom !== undefined
+          ) {
+            rparts.push(
+              "环比中位数 " + fmtSigned(Number(readings.median_mom) * 100, 2) +
+              "%（" + readings.with_mom + " 个小区可比）"
+            );
+          } else {
+            rparts.push("当期暂无可比环比");
+          }
+          var histN = Number(readings.with_price) - curN;
+          if (histN > 0) {
+            rparts.push("另有 " + histN + " 个小区仅有历史价，未计入中位数");
+          }
         } else {
-          rparts.push("暂无可比环比");
+          // 只有历史价时绝不给「最新价」，只说明当期覆盖为 0。
+          rparts.push(
+            "暂无当期价（全库最新一期 " + (readings.current_period || "—") +
+            " 无有价小区）；有价格读数的 " + readings.with_price + "/" +
+            totalN + " 个小区均为历史价"
+          );
         }
         body.appendChild(
           el("div", { class: "city-readings" }, [
@@ -1638,6 +1653,15 @@
     return null;
   }
 
+  /** 取最后一条该字段有效的指标行（连同 week），用于标注价格期次。 */
+  function latestValidRow(series, key) {
+    for (var i = series.length - 1; i >= 0; i--) {
+      var v = series[i][key];
+      if (v !== null && v !== undefined && !isNaN(Number(v))) return series[i];
+    }
+    return null;
+  }
+
   function renderDetailHead(detail, series) {
     var dp = series ? series.length : 0;
     var sufficient = dp >= 2; // 少于 2 期不给温度/阶段，避免过度解读
@@ -1691,12 +1715,36 @@
           el("span", { class: "unit", text: " °C" }),
         ]),
       ]));
+    } else {
+      // 温度空态说明数据不足原因，不留白、也不给 0（docs/04；T-76 F-76-2）。
+      metrics.appendChild(el("div", { class: "metric" }, [
+        el("span", { class: "k", text: "最新温度" }),
+        el("span", { class: "v", style: "font-size:22px" }, [
+          document.createTextNode("—"),
+          el("span", { class: "unit", text: " 数据不足：未达温度门槛" }),
+        ]),
+      ]));
     }
+    // 价格必须带期次：非全库最新一期显式标「历史」，2019 价不得冒充最新价。
+    var priceRow = latestValidRow(series, "price");
+    var priceWeek = priceRow ? priceRow.week : null;
+    var priceIsCurrent = !!(
+      priceWeek && detail.current_week && priceWeek === detail.current_week
+    );
     metrics.appendChild(el("div", { class: "metric" }, [
-      el("span", { class: "k", text: "最新价格" }),
+      el("span", {
+        class: "k",
+        text: priceIsCurrent ? "最新价格" : (priceWeek ? "历史价格" : "最新价格"),
+      }),
       el("span", { class: "v" }, [
-        document.createTextNode(fmtNum(latestValid(series, "price"), 0)),
+        document.createTextNode(fmtNum(priceRow ? priceRow.price : null, 0)),
         el("span", { class: "unit", text: " 元/㎡" }),
+        priceWeek
+          ? el("span", {
+              class: "metric-period" + (priceIsCurrent ? "" : " hist"),
+              text: " · " + priceWeek + (priceIsCurrent ? "" : "（历史）"),
+            })
+          : null,
       ]),
     ]));
     metrics.appendChild(el("div", { class: "metric" }, [

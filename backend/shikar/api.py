@@ -496,6 +496,14 @@ def _route(
             for row in rows:
                 if row.get("id") == xiaoqu_id:
                     detail = dict(row)
+                    # 期次口径：全库最新一期，供前端判定详情价格是否为当期；
+                    # 与目录 price_is_current 同一口径（T-76 F-76-2）。
+                    current_row = conn.execute(
+                        "SELECT MAX(week) AS w FROM xiaoqu_metric_weekly"
+                    ).fetchone()
+                    detail["current_week"] = (
+                        current_row["w"] if current_row is not None else None
+                    )
                     # 同板块均价对比（文字展示用，不新增端点；单条只读聚合，无写事务）。
                     stats = storage.plate_price_stats(
                         conn, detail.get("city"), detail.get("plate")
