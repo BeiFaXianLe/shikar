@@ -11,9 +11,22 @@ if [ -f .secrets/gh-token ]; then
   export GH_TOKEN
 fi
 
-# 1) 更新当期快照（房天下公开聚合）
-python3 scripts/fetch_fang.py --city bj --pages 100 --delay 1.5 || echo "fetch bj failed (continue)"
-python3 scripts/fetch_fang.py --city tj --pages 100 --delay 1.5 || echo "fetch tj failed (continue)"
+# 1) 更新当期快照（房天下公开聚合，按板块切片）
+# 源站 list_ajax 对超过 total 的页码会重复返回前段数据（不是空页），整城列表固定
+# --pages 100 只能拿到 1000 条/城/期。按板块切片后由 page1 的 pageConfig.total
+# 推出计划页数，抓完即停；每轮输出 JOURNAL 行（planned/fetched/added/errors）。
+for city in bj tj; do
+  PLATES_FILE="deploy/plates_${city}.txt"
+  if [ ! -f "$PLATES_FILE" ]; then
+    echo "ERROR: $PLATES_FILE 缺失，跳过 $city（请先从源站列表页生成板块清单）"
+    continue
+  fi
+  while read -r d p; do
+    [ -z "$d" ] && continue
+    python3 scripts/fetch_fang.py --city "$city" --district "$d" --plate "$p" --delay 1.5 \
+      || echo "fetch $city ${d}_${p} failed (continue)"
+  done < "$PLATES_FILE"
+done
 
 # 2) 每周随机采样历史成交（合并累积；bj 300 + tj 200 = 500，随机间隔+少量并发，公开页无需登录）
 python3 scripts/sample_fang_preview.py --city bj --n 300 --workers 4 --out data/fang_preview_all.csv || echo "sample bj failed (continue)"
