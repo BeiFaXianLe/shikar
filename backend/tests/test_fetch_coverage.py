@@ -12,10 +12,12 @@
 
 from __future__ import annotations
 
+import csv
 import importlib.util
 import json
 import os
 import sys
+import urllib.parse
 
 import pytest
 
@@ -49,8 +51,9 @@ def _html_with_items(ids):
     return body
 
 
-def _list_page_html(total):
-    return f"<script>pageConfig.total='{total}';</script>"
+def _list_page_html(total, district="朝阳", commerce="红庙"):
+    return (f"<script>pageConfig.total='{total}';"
+            f"pageConfig.district='{district}';pageConfig.commerce='{commerce}';</script>")
 
 
 class FakeOpener:
@@ -71,13 +74,13 @@ class FakeOpener:
             tail = url.rsplit("_list_pinggu_", 1)[1].strip("/")
             d, p = tail.split("_")
             total = self.plate_totals.get((d, p), 0)
-            return _list_page_html(total)
+            return _list_page_html(total, "海淀", "北京大学")
         # ajax 页
         if "list_ajax_" in url:
             tail = url.rsplit("list_ajax_", 1)[1]
             head, _, qs = tail.partition("/")
             d, p = head.split("_")
-            page = int(qs.split("page=")[1])
+            page = int(qs.split("page=")[1].split("&", 1)[0])
             if (d, p, page) in self.fail_pages:
                 raise RuntimeError("HTTP 429 Too Many Requests")
             total = self.plate_totals.get((d, p), 0)
@@ -200,5 +203,47 @@ def test_fetch_emits_json_journal(tmp_path, monkeypatch, capsys):
     assert j["fetched_pages"] == 3
     assert j["added"] == 25
     assert j["errors"] == 0
+
+
+def test_slice_urls_use_chinese_names_and_return_distinct_ids(tmp_path, monkeypatch):
+    """两个板块必须携带各自中文名；假源站据此切片，禁止整城列表冒充新增。"""
+    slices = [
+        ("1", "44", "朝阳", "红庙", [101, 102]),
+        ("987", "5499", "燕郊", "燕郊", [201, 202]),
+    ]
+    slice_names = {(d, p): (district, commerce) for d, p, district, commerce, _ in slices}
+    seen_ids = {}
+
+    def fake_get(op, url, ref):
+        if "_list_pinggu_" in url:
+            d, p = url.rsplit("_list_pinggu_", 1)[1].strip("/").split("_")
+            return _list_page_html(20, *slice_names[(d, p)])
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        if query.get("district") is None or query.get("commerce") is None:
+            return _html_with_items([901, 902])
+        d, p = url.rsplit("list_ajax_", 1)[1].split("/", 1)[0].split("_")
+        district, commerce = slice_names[(d, p)]
+        assert query.get("district") == [district]
+        assert query.get("commerce") == [commerce]
+        ids = next(item[4] for item in slices if item[:2] == (d, p))
+        seen_ids[(d, p)] = set(ids)
+        return _html_with_items(ids)
+
+    monkeypatch.setattr(fetch_fang, "opener", lambda: object())
+    monkeypatch.setattr(fetch_fang, "get", fake_get)
+    monkeypatch.setattr(fetch_fang.time, "sleep", lambda s: None)
+    monkeypatch.setattr(fetch_fang, "OUT", str(tmp_path / "fang.csv"))
+
+    for d, p, district, commerce, ids in slices:
+        monkeypatch.setattr(sys, "argv", [
+            "fetch_fang.py", "--city", "bj", "--district", d, "--plate", p, "--delay", "0",
+        ])
+        assert fetch_fang.main() == 0
+        with open(fetch_fang.OUT, encoding="utf-8-sig", newline="") as f:
+            written_ids = {int(r["xiaoqu_id"]) for r in csv.DictReader(f)}
+        assert set(ids) <= written_ids
+
+    assert len(seen_ids) == 2
+    assert seen_ids[("1", "44")].isdisjoint(seen_ids[("987", "5499")])
 
 
