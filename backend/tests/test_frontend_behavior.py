@@ -77,6 +77,14 @@ def _seed(conn: sqlite3.Connection) -> None:
                             "mom4": None, "mom13": None, "supply": None, "vol30": None,
                             "absorb": None, "bargain": None, "heat": None,
                             "temperature": None, "stage": None})
+    # 2019-only 小区：只有历史价，用于验证详情/首页不把它当「最新价」（T-76 F-76-2）。
+    upsert_xiaoqu(conn, {"id": "x3", "name": "小区x3", "city": "北京", "district": "西城",
+                         "plate": "p", "alias": None, "lng": 116.29, "lat": 39.97,
+                         "build_year": None, "households": None})
+    upsert_metric(conn, {"xiaoqu_id": "x3", "week": "2019-02", "price": 40000.0,
+                        "mom4": None, "mom13": None, "supply": None, "vol30": None,
+                        "absorb": None, "bargain": None, "heat": None,
+                        "temperature": None, "stage": None})
     subway.import_geojson(conn, _GEOJSON, community_crs="wgs84")
 
     # 医院：等级 / 性质两行与 ownership 筛选的断言数据。
@@ -172,6 +180,50 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 def _run_node_harness(cdp_port: int, base_port: int) -> dict:
     # 先替换 BASE_PORT 再替换 PORT，避免 "PORT" 命中 "BASE_PORT" 的子串。
     script = _NODE_HARNESS.replace("BASE_PORT", str(base_port)).replace("__CDP_PORT__", str(cdp_port))
+    proc = subprocess.run(
+        ["node", "-e", script], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=60,
+    )
+    out = (proc.stdout or "").strip().splitlines()
+    if not out:
+        pytest.skip(f"Node harness 无输出（stderr={proc.stderr[:300]}）")
+    return json.loads(out[-1])
+
+
+# 详情价格期次单独一个 harness：避免把额外的详情导航塞进其他用例共用的
+# _NODE_HARNESS，导致共享 Edge 的后续用例受残留页面状态影响。
+_NODE_HARNESS_DETAIL_PERIOD = r"""
+const http=require('http');
+function g(p){return new Promise((res,rej)=>{http.get({host:'127.0.0.1',port:__CDP_PORT__,path:p},r=>{let d='';r.on('data',c=>d+=c);r.on('end',()=>res(d));}).on('error',rej);});}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+(async()=>{
+  const list=JSON.parse(await g('/json'));
+  const page=list.find(t=>t.type==='page'&&t.url.includes(BASE_PORT));
+  if(!page){console.log(JSON.stringify({err:'no target'}));process.exit(0);}
+  const ws=new WebSocket(page.webSocketDebuggerUrl);let id=0;const pend={};
+  const send=(m,p)=>new Promise(r=>{const i=++id;pend[i]={r};ws.send(JSON.stringify({id:i,method:m,params:p}));});
+  await new Promise(r=>ws.addEventListener('open',r));
+  ws.addEventListener('message',ev=>{const m=JSON.parse(ev.data);if(m.id&&pend[m.id]){pend[m.id].r(m.result);delete pend[m.id];}});
+  await send('Runtime.enable',{});await send('Page.enable',{});
+  const ev=async e=>{const r=await send('Runtime.evaluate',{expression:e,returnByValue:true,awaitPromise:true});return r.exceptionDetails?{__err:r.exceptionDetails.text}:r.result.value;};
+  const K=`(function(){var ks=document.querySelectorAll('.detail-metrics .metric .k');for(var i=0;i<ks.length;i++){if(ks[i].textContent.indexOf('价格')>=0)return ks[i].textContent;}return 'none';})()`;
+  const V=`(function(){var vs=document.querySelectorAll('.detail-metrics .metric .v');for(var i=0;i<vs.length;i++){if(vs[i].textContent.indexOf('元/㎡')>=0)return vs[i].textContent;}return 'none';})()`;
+  const out={};
+  // x3 只有 2019-02（历史价）；x1 有 2026-W46（当期价）
+  await send('Page.navigate',{url:`http://127.0.0.1:${BASE_PORT}/#/xiaoqu/x3`});await sleep(1800);
+  out.histKey=await ev(K);out.histText=await ev(V);
+  await send('Page.navigate',{url:`http://127.0.0.1:${BASE_PORT}/#/xiaoqu/x1`});await sleep(1800);
+  out.curKey=await ev(K);out.curText=await ev(V);
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})().catch(e=>{console.log(JSON.stringify({err:String(e&&e.message||e)}));process.exit(0);});
+"""
+
+
+def _run_detail_period_harness(cdp_port: int, base_port: int) -> dict:
+    script = _NODE_HARNESS_DETAIL_PERIOD.replace("BASE_PORT", str(base_port)).replace(
+        "__CDP_PORT__", str(cdp_port)
+    )
     proc = subprocess.run(
         ["node", "-e", script], capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=60,
@@ -283,17 +335,33 @@ def test_frontend_hospital_ownership_rows(browser_env):
 def test_frontend_home_readings_layer(browser_env):
     """首页读数层：温度不足时不留空白，给出样本数、最新价中位数并声明「不构成趋势判断」。
 
-    种子数据里两个小区都有价格（2019-02 与 2026-W46）但没有温度，因此
-    `count=0`、`temperature=null`，而读数层应为「样本 2/2」、中位数 60500。
+    种子数据里 x1/x2 有 2026-W46 当期价、x3 只有 2019-02 历史价，且都没有温度，
+    因此 `count=0`、`temperature=null`；读数层应为「当期样本 2/3」、中位数 60500，
+    并显式说明另有 1 个小区仅有历史价未计入。
     """
     out = _run_node_harness(browser_env["cdp_port"], browser_env["base_port"])
     assert "err" not in out, out
     assert "数据不足" in out["gaugeLabel"], out["gaugeLabel"]
     assert out["readingsTitle"] == "读数层 · 仅读数，不构成趋势判断", out["readingsTitle"]
     body = out["readingsBody"]
-    assert "样本 2/2 个小区" in body, body
-    assert "60500" in body, body                      # (60000+61000)/2
+    # 当期样本 2/3：x1、x2 有 2026 当期价；x3 只有 2019 历史价，不参与中位数。
+    assert "当期（2026-W46）样本 2/3 个小区" in body, body
+    assert "当期价中位数 60500 元/㎡" in body, body  # (60000+61000)/2
+    assert "另有 1 个小区仅有历史价，未计入中位数" in body, body
     assert "暂无可比环比" in body, body                # 种子里 mom4 全为空
+
+
+def test_frontend_detail_price_period(browser_env):
+    """详情价格必须标期次：x3 只有 2019-02 → 「历史价格 … 2019-02（历史）」；
+    x1 最新为 2026-W46（当期）→ 「最新价格 … 2026-W46」，不标历史。"""
+    out = _run_detail_period_harness(browser_env["cdp_port"], browser_env["base_port"])
+    assert "err" not in out, out
+    assert out["histKey"] == "历史价格", out["histKey"]
+    assert "2019-02（历史）" in out["histText"], out["histText"]
+    assert "40000" in out["histText"], out["histText"]
+    assert out["curKey"] == "最新价格", out["curKey"]
+    assert "2026-W46" in out["curText"], out["curText"]
+    assert "历史" not in out["curText"], out["curText"]
 
 
 # --------------------------------------------------------------------------- #
