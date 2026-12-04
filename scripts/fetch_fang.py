@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
-"""按页抓取房天下公开小区聚合数据，合并写入 data/fang_2026.csv（可续跑、去重）。
+"""按板块切片抓取房天下公开小区聚合数据，合并写入 data/fang_2026.csv（可续跑、去重）。
 仅公开聚合指标，低频、限量，不绕过验证。个人自用。
 
+为什么按板块切片：源站 list_ajax 对超过 total 的页码会重复返回前段数据（不是空页），
+而整城列表 pageConfig.total ≈ 1.9 万（北京），按固定 --pages 100 只能拿到 1000 条/城/期；
+按 ``<district>_<plate>`` 切片后每个板块 total < 1000，页数可由 page1 的 total 推出，
+抓完即停，不会被「越界返回重复数据」误导。
+
 用法示例：
-  python scripts/fetch_fang.py --city bj --pages 100 --delay 1.5
-  python scripts/fetch_fang.py --city tj --pages 100 --delay 1.5
+  python scripts/fetch_fang.py --city bj --district 15277 --plate 2 --delay 1.5
+  python scripts/fetch_fang.py --city tj --district 11817 --plate 5 --delay 1.5
 """
-import argparse, csv, datetime, os, re, sys, time, urllib.request
+import argparse, csv, datetime, json, math, os, re, sys, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "data", "fang_2026.csv")
@@ -15,7 +20,11 @@ UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.
       "(KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1")
 CITIES = {"bj": "北京", "tj": "天津"}
 ITEM_RE = re.compile(r'<li dataflag="bg" data-bg="\{&quot;newcode&quot;:&quot;(\d+)&quot;\}">(.*?)</li>', re.S)
+TOTAL_RE = re.compile(r"pageConfig\.total='(\d+)'")
 FIELDS = ["city","district","plate","xiaoqu_id","xiaoqu_name","week","price","supply","built_year","mom1_pct","source"]
+PAGE_SIZE = 10
+MAX_RETRY = 3
+RETRY_BACKOFF = 5  # 秒，429/5xx 退避基数
 
 
 def opener():
@@ -71,10 +80,7 @@ def load_existing():
 
 
 def merge_rows(rows, items, cname, week):
-    """把一批抓取结果并入 ``rows``（键含 city/xiaoqu_id/week），返回新增行数。
-
-    同一周重跑幂等（同键跳过）；跨周自动追加新行。
-    """
+    """把一批抓取结果并入 ``rows``（键含 city/xiaoqu_id/week），返回新增行数。"""
     added = 0
     for it in items:
         key = (cname, it["xiaoqu_id"], week)
@@ -86,34 +92,91 @@ def merge_rows(rows, items, cname, week):
     return added
 
 
+def _get_with_retry(op, url, ref, retry=MAX_RETRY, backoff=RETRY_BACKOFF):
+    """限流/网络错误重试，最后一次失败抛出。返回 (html, attempts)。"""
+    last = None
+    for attempt in range(1, retry + 1):
+        try:
+            return get(op, url, ref), attempt
+        except Exception as e:  # noqa: BLE001 — 任何网络/HTTP 异常都走退避
+            last = e
+            print(f"  retry {attempt}/{retry} {url} ERR {e}", flush=True)
+            if attempt < retry:
+                time.sleep(backoff * attempt)
+    raise last
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--city", choices=["bj", "tj"], required=True)
-    ap.add_argument("--pages", type=int, default=100)
+    ap.add_argument("--district", required=True, help="源站 district id")
+    ap.add_argument("--plate", required=True, help="源站 plate id（与 district 组合唯一切片）")
     ap.add_argument("--delay", type=float, default=1.5)
     a = ap.parse_args()
-    cname = CITIES[a.city]; week = _iso_week()
-    rows = load_existing(); before = len(rows); added = 0
+
+    cname = CITIES[a.city]
+    week = _iso_week()
+    d, p = a.district, a.plate
+    list_url = f"https://m.fang.com/fangjia/{a.city}_list_pinggu_{d}_{p}/"
+    ajax_tpl = f"https://m.fang.com/fangjia/{a.city}_list_ajax_{d}_{p}/?page={{page}}"
+
+    rows = load_existing()
+    before = len(rows)
+    added = 0
+    fetched = 0
+    errors = 0
+    planned = 0
+
     op = opener()
-    for page in range(1, a.pages + 1):
+    try:
+        list_html, _ = _get_with_retry(op, list_url, f"https://m.fang.com/fangjia/{a.city}_list_pinggu/")
+    except Exception as e:
+        print(f"list page ERR {e}", flush=True)
+        print(f"JOURNAL " + json.dumps({
+            "city": cname, "district": d, "plate": p,
+            "planned_pages": 0, "fetched_pages": 0, "added": 0,
+            "errors": 1, "incomplete": True, "stage": "list",
+        }, ensure_ascii=False), flush=True)
+        return 1
+
+    m = TOTAL_RE.search(list_html)
+    total = int(m.group(1)) if m else 0
+    planned = math.ceil(total / PAGE_SIZE) if total else 0
+    print(f"{cname} {d}_{p} total={total} planned_pages={planned}", flush=True)
+
+    for page in range(1, planned + 1):
+        url = ajax_tpl.format(page=page)
         try:
-            html = get(op, f"https://m.fang.com/fangjia/{a.city}_list_ajax/?page={page}",
-                       f"https://m.fang.com/fangjia/{a.city}_list_pinggu/")
+            html, _ = _get_with_retry(op, url, list_url)
         except Exception as e:
-            print(f"page {page} ERR {e}", flush=True); break
+            errors += 1
+            print(f"page {page} ERR {e} (giving up on this page)", flush=True)
+            continue
         items = parse(html)
         if not items:
-            print(f"page {page} empty/blocked, stop", flush=True); break
+            # 真空页：源站没有更多数据（或触发了反爬返回空 body）
+            print(f"page {page} empty, stop slice early", flush=True)
+            break
         added += merge_rows(rows, items, cname, week)
+        fetched += 1
         time.sleep(a.delay)
-        if page % 20 == 0:
-            print(f"{cname} page {page} added={added} total={len(rows)}", flush=True)
+
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS); w.writeheader()
-        for r in rows.values(): w.writerow({k: r.get(k, "") for k in FIELDS})
-    print(f"before={before} added={added} total={len(rows)} -> {OUT}", flush=True)
+        for r in rows.values():
+            w.writerow({k: r.get(k, "") for k in FIELDS})
+
+    incomplete = errors > 0 or (fetched < planned)
+    print(f"before={before} added={added} total={len(rows)} planned_pages={planned} "
+          f"fetched_pages={fetched} errors={errors} -> {OUT}", flush=True)
+    print("JOURNAL " + json.dumps({
+        "city": cname, "district": d, "plate": p,
+        "planned_pages": planned, "fetched_pages": fetched,
+        "added": added, "errors": errors, "incomplete": incomplete,
+    }, ensure_ascii=False), flush=True)
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
