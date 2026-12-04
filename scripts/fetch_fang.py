@@ -11,7 +11,7 @@
   python scripts/fetch_fang.py --city bj --district 15277 --plate 2 --delay 1.5
   python scripts/fetch_fang.py --city tj --district 11817 --plate 5 --delay 1.5
 """
-import argparse, csv, datetime, json, math, os, re, sys, time, urllib.request
+import argparse, csv, datetime, json, math, os, re, sys, time, urllib.parse, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "data", "fang_2026.csv")
@@ -21,6 +21,10 @@ UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.
 CITIES = {"bj": "北京", "tj": "天津"}
 ITEM_RE = re.compile(r'<li dataflag="bg" data-bg="\{&quot;newcode&quot;:&quot;(\d+)&quot;\}">(.*?)</li>', re.S)
 TOTAL_RE = re.compile(r"pageConfig\.total='(\d+)'")
+SLICE_NAME_RES = {
+    key: re.compile(rf"pageConfig\.{key}='([^']+)'")
+    for key in ("district", "commerce")
+}
 FIELDS = ["city","district","plate","xiaoqu_id","xiaoqu_name","week","price","supply","built_year","mom1_pct","source"]
 PAGE_SIZE = 10
 MAX_RETRY = 3
@@ -141,6 +145,12 @@ def main():
 
     m = TOTAL_RE.search(list_html)
     total = int(m.group(1)) if m else 0
+    slice_names = {
+        key: (match.group(1) if (match := pattern.search(list_html)) else "")
+        for key, pattern in SLICE_NAME_RES.items()
+    }
+    # 源站只认中文名查询参数；URL 路径中的数字切片会被忽略并回退整城列表。
+    ajax_tpl += "&" + urllib.parse.urlencode(slice_names)
     planned = math.ceil(total / PAGE_SIZE) if total else 0
     print(f"{cname} {d}_{p} total={total} planned_pages={planned}", flush=True)
 
