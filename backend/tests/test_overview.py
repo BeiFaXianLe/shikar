@@ -288,9 +288,11 @@ def _add_metric_xq(conn, xid: str, district: str,
 def test_overview_readings_include_insufficient(empty_conn: sqlite3.Connection) -> None:
     """门槛不足的小区没有温度，但它的价格读数仍应计入读数层。
 
-    场景：北京有两小区——一个 6 期（合格）、一个 1 期（不足）。
-    期望 ``count==1``（只有合格者）、``insufficient==1``，而
-    ``readings.with_price==2``（两者都有价格）。这正是首页「温度留空但读数仍在」
+    场景：北京有两小区——一个 14 期（合格，最新价在 LAST_WEEK）、一个只 1 期
+    （不足，价格停在 2024-W01）。期望 ``count==1``（只有合格者）、
+    ``insufficient==1``；``readings.with_price==2``（两者都有价格读数），但当期
+    （LAST_WEEK）覆盖只有合格小区 1 个——不足小区的 2024 价属于历史价，不得混入
+    「最新价中位数」（T-76 F-76-2）。这正是首页「温度留空但读数仍在、且标清期次」
     的依据（docs/04 §0.4）。
     """
     ingest(empty_conn, _linear_records("北京", "朝阳", "六期合格", 50000.0, 1000.0))
@@ -300,12 +302,37 @@ def test_overview_readings_include_insufficient(empty_conn: sqlite3.Connection) 
     assert city["count"] == 1
     assert city["insufficient"] == 1
     assert city["readings"]["with_price"] == 2
+    assert city["readings"]["with_current_price"] == 1
     assert city["readings"]["total"] == 2
-    # 最新价：合格小区 50000+1000×(WEEKS-1) 与不足小区 70000 的中位数。
+    assert city["readings"]["current_period"] == LAST_WEEK
+    # 中位数只取当期（LAST_WEEK）价格；停在 2024-W01 的 70000 是历史价，不参与。
     # rebase 到首页读数层后 WEEKS 由 6 增至 14（新 mom4 需 28±7 天的日历跨度），
     # 故这里按 WEEKS 推算，不再写死 55000。
     latest_qualified = 50000.0 + 1000.0 * (WEEKS - 1)
-    assert city["readings"]["median_price"] == (latest_qualified + 70000.0) / 2
+    assert city["readings"]["median_price"] == latest_qualified
+
+
+def test_overview_readings_median_only_counts_current_period(
+    empty_conn: sqlite3.Connection,
+) -> None:
+    """2019 历史价不得冒充当期价混入「最新价中位数」（T-76 F-76-2）。
+
+    构造：一个小区只有 2019-02 的 40000（历史价），另一个小区有 2026-W46 的
+    60000（当期价）。旧实现把两个「各自最新价」混算，中位数 = 50000，等于把
+    2019 价当成最新价；修正后中位数只统计当期价 = 60000，并显式给出当期覆盖
+    1/2、历史覆盖仍保留在 ``with_price``。
+    """
+    _add_metric_xq(empty_conn, "OLD", "朝阳", [("2019-02", 40000.0, None)])
+    _add_metric_xq(empty_conn, "CUR", "海淀", [("2026-W46", 60000.0, None)])
+
+    readings = compute_overview(empty_conn)["cities"][0]["readings"]
+    assert readings["current_period"] == "2026-W46"
+    # 有价读数仍是 2 个（历史价也是真实读数），但当期覆盖只有 1 个。
+    assert readings["with_price"] == 2
+    assert readings["with_current_price"] == 1
+    # 旧实现的 50000 会把 2019 价当最新价；这里必须只算当期。
+    assert readings["median_price"] == 60000.0
+    assert readings["with_mom"] == 0
 
 
 def test_overview_readings_mom4_fraction_and_median(empty_conn: sqlite3.Connection) -> None:
@@ -336,7 +363,8 @@ def test_overview_readings_empty_when_no_price(empty_conn: sqlite3.Connection) -
     })
     city = compute_overview(empty_conn)["cities"][0]
     assert city["readings"] == {
-        "with_price": 0, "total": 1, "median_price": None,
+        "with_price": 0, "with_current_price": 0, "total": 1,
+        "current_period": "2024-W05", "median_price": None,
         "with_mom": 0, "median_mom": None,
     }
 
@@ -450,10 +478,14 @@ def test_api_overview(live_server: dict) -> None:
         assert city["count"] == 2
         # 读数层：不判趋势，只给读数（docs/04 §0.4）。
         assert set(city["readings"]) == {
-            "with_price", "total", "median_price", "with_mom", "median_mom",
+            "with_price", "with_current_price", "total", "current_period",
+            "median_price", "with_mom", "median_mom",
         }
         assert city["readings"]["with_price"] == 2
         assert city["readings"]["total"] == 2
+        # 造数每小区都到 LAST_WEEK，当期覆盖应等于有价覆盖。
+        assert city["readings"]["with_current_price"] == 2
+        assert city["readings"]["current_period"] == LAST_WEEK
 
 
 # --------------------------------------------------------------------------- #
