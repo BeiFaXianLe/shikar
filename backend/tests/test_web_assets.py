@@ -45,6 +45,12 @@ def test_no_external_links() -> None:
     """三个文件都不得包含 ``http://`` 或 ``https://`` 外链资源。"""
     for name in _WEB_FILES:
         text = _read(name)
+        if name == "app.js":
+            # 仅允许这两个由用户点击的来源链接。外部脚本、样式、请求等仍禁止。
+            for prefix in ('link("https://m.fang.com/fangjia/xiaoqu/"',
+                           'link("https://cn.bing.com/search?q="'):
+                text = text.replace(prefix, "", 1)
+            assert 'rel: "noopener noreferrer"' in text
         assert "http://" not in text, f"{name} 含 http:// 外链"
         assert "https://" not in text, f"{name} 含 https:// 外链"
 

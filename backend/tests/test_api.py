@@ -19,6 +19,7 @@ import json
 import sqlite3
 import threading
 from typing import Iterator
+from urllib.parse import quote
 
 import pytest
 
@@ -345,3 +346,76 @@ def test_detail_plate_stats_null_when_no_plate() -> None:
         srv.shutdown()
         srv.server_close()
         conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# 房价看板 /api/price-board
+# --------------------------------------------------------------------------- #
+def test_price_board_structure(live_server: dict) -> None:
+    """``/api/price-board`` 返回 docs/51 §2.2 的冻结结构。"""
+    status, headers, payload = _json(
+        live_server, "GET", "/api/price-board?city=" + quote("北京")
+    )
+    assert status == 200
+    assert headers["content-type"] == "application/json; charset=utf-8"
+    assert payload["city"] == "北京"
+    assert payload["district"] is None
+    assert payload["week"] == "2026-W03"
+    assert payload["source"] == "fang"
+    assert payload["district_known"] is True
+    # X1 是北京唯一有指标的小区：3 周价格 5.1/5.2/5.3，取最新周。
+    assert payload["coverage"] == {
+        "n": 1, "priced": 1, "with_mom": 1, "with_supply": 1,
+        "snapshot": 1, "all": 2,
+    }
+    assert payload["kpi"]["median_price"] == pytest.approx(5.3)
+    assert payload["kpi"]["median_mom"] == pytest.approx(0.1)
+    assert payload["kpi"]["supply_sum"] == 10
+    assert payload["kpi"]["supply_median"] == 10
+    assert [band["n"] for band in payload["bands"]] == [1, 0, 0, 0, 0, 0]
+    assert payload["plates"]["qualified"] == 0
+    assert payload["available_districts"] == ["朝阳"]
+
+
+def test_price_board_district_filter(live_server: dict) -> None:
+    """区筛选收窄作用域；区对比仍列全城市。"""
+    path = (
+        "/api/price-board?city=" + quote("北京")
+        + "&district=" + quote("朝阳")
+    )
+    status, _h, payload = _json(live_server, "GET", path)
+    assert status == 200
+    assert payload["district"] == "朝阳"
+    assert payload["district_known"] is True
+    assert payload["coverage"]["n"] == 1
+    assert payload["coverage"]["all"] == 1
+    assert {d["district"] for d in payload["districts"]} == {"朝阳"}
+
+
+def test_price_board_unknown_district_is_not_an_error(live_server: dict) -> None:
+    """区名未知不报错：district_known=false 且返回空作用域。"""
+    path = (
+        "/api/price-board?city=" + quote("北京")
+        + "&district=" + quote("不存在")
+    )
+    status, _h, payload = _json(live_server, "GET", path)
+    assert status == 200
+    assert payload["district_known"] is False
+    assert payload["coverage"]["n"] == 0
+    assert payload["coverage"]["all"] == 0
+
+
+def test_price_board_missing_city_400(live_server: dict) -> None:
+    """缺少 city 返回 400 JSON。"""
+    status, _h, payload = _json(live_server, "GET", "/api/price-board")
+    assert status == 400
+    assert "error" in payload
+
+
+def test_price_board_unknown_city_400(live_server: dict) -> None:
+    """未知城市返回 400 JSON。"""
+    status, _h, payload = _json(
+        live_server, "GET", "/api/price-board?city=" + quote("上海")
+    )
+    assert status == 400
+    assert "error" in payload

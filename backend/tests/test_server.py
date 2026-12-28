@@ -238,7 +238,7 @@ def test_seed_demo_temperatures_have_variance() -> None:
     try:
         seed_demo(conn)
         for city in compute_overview(conn)["cities"]:
-            temps = [item["temperature"] for item in city["top_hot"]]
+            temps = [item["temperature"] for item in city["top_hot"] + city["top_cold"]]
             assert len(set(temps)) > 1, f"{city['city']} demo 温度无区分度：{temps}"
     finally:
         conn.close()

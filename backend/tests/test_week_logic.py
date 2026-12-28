@@ -322,3 +322,39 @@ def test_recompute_threshold_is_the_single_gate(monkeypatch, tmp_path):
         assert has_temp() is False
     finally:
         conn.close()
+
+
+def test_first_empty_district_uses_consistent_later_rows_only(monkeypatch, tmp_path):
+    rows = _weekly_rows(n=3)
+    rows[0]["district"] = ""
+    def extra(xid, **kw):
+        return [dict(r, xiaoqu_id=xid, **(kw if i == 2 else {})) for i, r in enumerate(rows)]
+    all_rows = extra("A") + extra("B", district="东城")
+    for field in ("plate", "xiaoqu_name"):
+        changed = extra(field, **{field:"变更"})
+        changed[1]["district"] = ""
+        all_rows.extend(changed)
+    conn = _run_main(monkeypatch, tmp_path, all_rows)
+    try:
+        meta = dict(conn.execute("select id,district from xiaoqu"))
+        assert meta == {"北京|A":"朝阳", "北京|B":"", "北京|plate":"", "北京|xiaoqu_name":""}
+        assert conn.execute("select count(*) from xiaoqu_metric_weekly").fetchone()[0] == 12
+    finally:
+        conn.close()
+
+
+def test_unique_communities_and_history_quota(monkeypatch,tmp_path):
+    sample = _load_script("sample_fang_preview")
+    path = tmp_path / "snapshot.csv"
+    path.write_text("city,xiaoqu_id,week\n北京,1,2026-W51\n北京,1,2026-W50\n天津,1,2026-W52\n",
+                    encoding="utf-8-sig")
+    monkeypatch.setattr(sample,"FANG_CSV",str(path))
+    rows = sample.load_communities("bj")
+    assert len(rows)==1 and rows[0]["week"]=="2026-W51"
+    rows = [{"city":"北京","xiaoqu_id":str(i)} for i in range(30)]
+    covered = {("北京|"+str(i),"2026-10","100","1") : {} for i in range(10)}
+    picks = sample.sample_communities(rows,covered,20)
+    assert len({r["xiaoqu_id"] for r in picks})==20
+    assert sum(int(r["xiaoqu_id"])<10 for r in picks)==1
+    assert len(sample.sample_communities(rows,{},50))==30
+    assert len(sample.sample_communities(rows[:6],covered,5))==5

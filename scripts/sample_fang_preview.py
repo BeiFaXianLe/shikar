@@ -28,12 +28,30 @@ _counter = {"i": 0, "ok": 0}
 
 def load_communities(city_code):
     city = {"bj": "北京", "tj": "天津"}[city_code]
-    rows = []
+    rows = {}
     with open(FANG_CSV, "r", encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f):
             if r.get("city") == city and r.get("xiaoqu_id"):
-                rows.append(r)
-    return rows
+                key = r["xiaoqu_id"]
+                if key not in rows or r.get("week", "") > rows[key].get("week", ""):
+                    rows[key] = r
+    return list(rows.values())
+
+
+def sample_communities(rows, existing, n):
+    """约 95% 名额用于扩面，其余回访有记录的小区。任一池不足则互补。"""
+    covered = {key[0] for key in existing}
+    fresh, revisit = [], []
+    for row in rows:
+        xid = row["city"] + "|" + row["xiaoqu_id"]
+        (revisit if xid in covered else fresh).append(row)
+    random.shuffle(fresh)
+    random.shuffle(revisit)
+    n = min(max(0, n), len(rows))
+    old_count = min(len(revisit), max(n // 20, n - len(fresh)))
+    selected = fresh[:n-old_count] + revisit[:old_count]
+    random.shuffle(selected)
+    return selected
 
 
 def load_existing(out):
@@ -84,10 +102,9 @@ def main():
     if a.seed is not None:
         random.seed(a.seed)
     rows = load_communities(a.city)
-    random.shuffle(rows)
-    sample = rows[: a.n]
     city_cn = {"bj": "北京", "tj": "天津"}[a.city]
     existing = load_existing(a.out)
+    sample = sample_communities(rows, existing, a.n)
     before = len(existing)
     print(f"随机采样 {len(sample)}/{len(rows)} 小区（{city_cn}），并发 {a.workers}，已有 {before} 行", flush=True)
 

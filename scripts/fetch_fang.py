@@ -62,12 +62,14 @@ def parse(html):
         if not name or not price:
             continue
         dpt = dp.group(1).strip() if dp else ""
-        _, _, plate = dpt.partition("-")
+        district, sep, plate = dpt.partition("-")
+        if not sep:
+            district, plate = "", dpt
         change = ""
         if chg:
             v = float(chg.group(2)); change = v if chg.group(1) == "up" else -v
         out.append({"xiaoqu_id": newcode, "xiaoqu_name": re.sub(r"<.*?>", "", name.group(1)).strip(),
-                    "plate": plate.strip(), "built_year": year.group(1) if year else "",
+                    "district": district.strip(), "plate": plate.strip(), "built_year": year.group(1) if year else "",
                     "supply": supply.group(1) if supply else "", "price": price.group(1), "mom1_pct": change})
     return out
 
@@ -167,6 +169,11 @@ def main():
             # 真空页：源站没有更多数据（或触发了反爬返回空 body）
             print(f"page {page} empty, stop slice early", flush=True)
             break
+        # 优先保留单条记录的分区。只有板块与中文切片相符时，才用切片名补缺。
+        for item in items:
+            if (not item.get("district") and item.get("plate")
+                    and item["plate"] == slice_names["commerce"].strip()):
+                item["district"] = slice_names["district"].strip()
         added += merge_rows(rows, items, cname, week)
         fetched += 1
         time.sleep(a.delay)

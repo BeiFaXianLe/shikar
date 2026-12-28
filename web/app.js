@@ -377,18 +377,33 @@
       var xt = svgEl("text", {
         x: x(i), y: H - 12, fill: "#8f8b83", "font-size": "11", "text-anchor": "middle",
       });
-      xt.textContent = shortWeek(p.week);
+      xt.textContent = periodLabel(p.week,"short").replace("年","/").replace("月","/").replace(/日$|\/$/,"");
       svg.appendChild(xt);
     });
 
     return svg;
   }
 
-  /** "2025-W03" → "W03"。 */
-  function shortWeek(week) {
-    if (!week) return "";
-    var m = String(week).match(/W\d+$/i);
-    return m ? m[0].toUpperCase() : String(week);
+  // ISO 周以周一标识。只格式化展示文字，接口和筛选值保留原期次。
+  function periodLabel(value, mode) {
+    var raw = String(value || "");
+    var month = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(raw);
+    if (month) return month[1]+"年"+Number(month[2])+"月";
+    var w = /^(\d{4})-W(\d{1,2})$/i.exec(raw);
+    if (!w || +w[2]<1 || +w[2]>53) return raw;
+    var d = new Date(Date.UTC(+w[1],0,4));
+    d.setUTCDate(4-(d.getUTCDay()+6)%7+7*(+w[2]-1));
+    var prefix = mode==="short" ? "" : d.getUTCFullYear()+"年";
+    return prefix+(d.getUTCMonth()+1)+"月"+(mode==="month" ? "" : d.getUTCDate()+"日");
+  }
+
+  function periodText(text) {
+    var year;
+    return text.replace(/(\d{4})-W\d{1,2}|W\d{1,2}|\d{4}-(?:0[1-9]|1[0-2])(?![-\d])/g,function(token,y){
+      if (y) year=y;
+      if (token[0]==="W") return year ? periodLabel(year+"-"+token,"short") : token;
+      return periodLabel(token);
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -437,6 +452,7 @@
       var q = (input.value || "").trim();
       rememberSearch(q);
       var target = q ? "#/catalog?q=" + encodeURIComponent(q) : "#/catalog";
+      if (form.closest(".find-head") && findState.city) target += (q ? "&" : "?") + "city=" + encodeURIComponent(findState.city);
       if (window.location.hash === target) route();
       else window.location.hash = target;
     });
@@ -449,7 +465,7 @@
 
     getJSON("/api/overview")
       .then(function (data) {
-        weekEl.textContent = data && data.week ? "数据周 " + data.week : "";
+        weekEl.textContent = data && data.week ? "数据月份 " + periodLabel(data.week,"month") : "";
         var cities = (data && data.cities) || [];
         appEl.innerHTML = "";
 
@@ -460,10 +476,11 @@
             el("p", {
               class: "hero-sub",
               text:
-                (data && data.week ? "数据周 " + data.week + " · " : "") +
+                (data && data.week ? "数据月份 " + periodLabel(data.week,"month") + " · " : "") +
                 "京津小区价格、温度与阶段信号，每周一次快照。",
             }),
             heroSearchForm(),
+            el("small", {class:"search-note", text:"搜小区自动分析周价走势 · 请勿填写个人信息"}),
             el("div", { class: "hero-actions" }, [
               el("a", { class: "hero-cta primary", href: "#/catalog", text: "浏览小区目录 →" }),
               el("a", { class: "hero-cta", href: "#/commute", text: "双点通勤" }),
@@ -525,7 +542,7 @@
       el("div", { class: "city-head" }, [
         el("div", { class: "city-name", text: city.city || "未知城市" }),
         el("div", { class: "city-count" }, [
-          document.createTextNode("小区 "),
+          document.createTextNode("收录小区 "),
           el("b", { text: String(city.count == null ? 0 : city.count) }),
         ]),
       ])
@@ -548,7 +565,8 @@
 
     function paint(data) {
       body.innerHTML = "";
-      var t = data.temperature;
+      var enough = data.count >= 3 && data.count >= data.total * 0.05;
+      var t = enough ? data.temperature : null;
       var numColor = tempColor(t);
       if (t === null || t === undefined) {
         // 无合格样本：不画仪表，避免 0 分表盘被误读成「极冷」。
@@ -558,7 +576,7 @@
               el("div", { class: "num", style: "color:" + numColor, text: "—" }),
               el("div", {
                 class: "label",
-                text: "数据不足：本城暂无满足 3 期 / 12 个月门槛的小区",
+                text: "温度样本不足，暂不评级（至少 3 个小区且覆盖 5%）",
               }),
             ]),
           ])
@@ -591,15 +609,15 @@
           "较上期 " + (delta > 0 ? "+" : "") + fmtNum(delta, 1) +
           "（" + (data.delta_count || 0) + " 个小区）";
       }
-      body.appendChild(el("div", { class: "city-delta", text: deltaText }));
+      if (enough && data.delta_count >= 2) body.appendChild(el("div", { class: "city-delta", text: deltaText }));
 
       if (insuf > 0) {
         body.appendChild(
           el("div", {
             class: "city-insufficient",
             text:
-              "本城 " + insuf + "/" + (data.total || insuf) +
-              " 个小区数据不足，未计入均温与榜单",
+              "本范围 " + insuf + "/" + (data.total || insuf) +
+              " 个小区数据不足，未计入温度榜；有可比价格的仍参与涨跌榜",
           })
         );
       }
@@ -612,7 +630,7 @@
         var totalN = readings.total || readings.with_price;
         var curN = Number(readings.with_current_price || 0);
         var periodTxt = readings.current_period
-          ? "（" + readings.current_period + "）"
+          ? "（" + periodLabel(readings.current_period) + "）"
           : "";
         if (curN > 0) {
           rparts.push("当期" + periodTxt + "样本 " + curN + "/" + totalN + " 个小区");
@@ -637,7 +655,7 @@
         } else {
           // 只有历史价时绝不给「最新价」，只说明当期覆盖为 0。
           rparts.push(
-            "暂无当期价（全库最新一期 " + (readings.current_period || "—") +
+            "暂无当期价（全库最新一期 " + (periodLabel(readings.current_period) || "—") +
             " 无有价小区）；有价格读数的 " + readings.with_price + "/" +
             totalN + " 个小区均为历史价"
           );
@@ -651,7 +669,7 @@
       }
 
       var districts = data.districts || [];
-      if (districts.length > 0) {
+      if (districts.length > 0 && !data.districtLabel) {
         var dh = el("div", { class: "district-heat" }, [
           el("div", { class: "dh-title", text: "分区温度" }),
         ]);
@@ -659,7 +677,7 @@
           dh.appendChild(
             el("div", { class: "dh-row" }, [
               el("span", { class: "dh-name", text: d.district || "未分区" }),
-              el("span", { class: "dh-temp", text: fmtNum(d.temperature, 1) }),
+              el("span", { class: "dh-temp", text: d.count >= 3 && d.count >= d.total * 0.05 ? fmtNum(d.temperature, 1) : "不足" }),
               el("span", {
                 class: "dh-meta",
                 text: d.insufficient > 0 ? "不足 " + d.insufficient : "",
@@ -677,15 +695,17 @@
 
       body.appendChild(
         el("div", { class: "boards" }, [
-          board("最热", "hot", data.top_hot),
-          board("最冷", "cold", data.top_cold),
-          board("升温最快", "rising", data.top_rising),
-          board("降温最快", "falling", data.top_falling),
+          board("近四周涨幅", "rising", data.price_up, "price"),
+          board("近四周跌幅", "falling", data.price_down, "price"),
+          enough ? board("最热", "hot", data.top_hot) : null,
+          enough ? board("最冷", "cold", data.top_cold) : null,
+          enough ? board("升温最快", "rising", data.top_rising, "delta") : null,
+          enough ? board("降温最快", "falling", data.top_falling, "delta") : null,
         ])
       );
       // 同步小区数（筛选后可能变化）。
       var cityCount = card.querySelector(".city-count b");
-      if (cityCount) cityCount.textContent = String(data.count == null ? 0 : data.count);
+      if (cityCount) cityCount.textContent = String(data.total || 0);
     }
 
     // 用整体概览中该城市的切片作初值（不传区时即「全市」）。
@@ -736,7 +756,7 @@
     return card;
   }
 
-  function board(title, kind, items) {
+  function board(title, kind, items, mode) {
     var wrap = el("div", { class: "board" });
     wrap.appendChild(
       el("div", { class: "board-title" }, [
@@ -756,7 +776,8 @@
         if (item.district) {
           nameNode.appendChild(el("span", { class: "district", text: "（" + item.district + "）" }));
         }
-        var meta = el("span", { class: "meta" }, [
+        var meta = mode ? el("span", {class:"meta",text:mode === "price" ?
+          fmtSigned(item.mom4*100,2)+"%" : fmtSigned(item.change,1)+" 分"}) : el("span", { class: "meta" }, [
           el("span", {
             class: "temp",
             style: "color:" + tempColor(item.temperature),
@@ -946,6 +967,195 @@
     }
   }
 
+  // Only mount on the private listener. No model request on navigation.
+  var researchAvailable;
+  var analysisCache = new Map();
+  function trendView(t) {
+    var pts = t.points, last = pts[pts.length-1];
+    if (!last) return el("p",{text:"暂无可核对的周价，暂不判断走势。"});
+    function metric(label,value) {
+      return el("div",{},[el("small",{text:label}),el("strong",{text:value})]);
+    }
+    var strip = el("div",{class:"trend-strip"},[
+      metric(periodLabel(last.week,"short")+" 当周 · 元/㎡",last.price.toLocaleString()),
+      metric("较四周前",t.change == null ? "缺对照" : (t.change>0?"+":"")+t.change.toFixed(2)+"%")
+    ]);
+    if (pts.length < 3) { strip.append(el("small",{text:"不足三期，趋势待观察"})); return strip; }
+    var prices = pts.map(function(x){return x.price;});
+    var low = Math.min.apply(null,prices), high = Math.max.apply(null,prices);
+    var range = Math.max(high-low,high*0.04,1);
+    var canvas = el("canvas",{width:600,height:110,role:"img",
+      "aria-label":pts.map(function(x){return periodLabel(x.week)+" "+x.price;}).join("，")});
+    var ctx = canvas.getContext("2d"), first = Date.parse(pts[0].date);
+    ctx.strokeStyle = ctx.fillStyle = "#e7c78f";
+    ctx.lineWidth = 4;
+    pts.forEach(function(x,i){
+      var px = 10+580*(Date.parse(x.date)-first)/(Date.parse(last.date)-first);
+      var py = 55-90*(x.price-(high+low)/2)/range;
+      if (i && Date.parse(x.date)-Date.parse(pts[i-1].date)===604800000) {
+        ctx.lineTo(px,py); ctx.stroke();
+      }
+      ctx.beginPath(); ctx.arc(px,py,5,0,Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(px,py);
+    });
+    strip.append(el("div",{class:"trend-plot"},[canvas,el("small",{text:periodLabel(pts[0].week)+" — "+periodLabel(last.week,"short")+" · "+pts.length+" 期"})]));
+    return strip;
+  }
+  function researchPanel(city, name, expand, communityId) {
+    var slot = el("div");
+    if (location.hostname !== "127.0.0.1" && name) {
+      var box = el("details", { class: "research" });
+      box.open = expand;
+      box.appendChild(el("summary", { text: "公开来源核对 · " + name }));
+      var sources = el("div", { class: "research-report" });
+      box.appendChild(sources);
+      slot.appendChild(box);
+      function link(href, label) {
+        sources.appendChild(el("a", { href: href, target: "_blank", rel: "noopener noreferrer", text: label + " ↗" }));
+      }
+      var code = city === "北京" ? "bj" : city === "天津" ? "tj" : "";
+      var cid = String(communityId || "").split("|");
+      if (code && cid[0] === city && /^[0-9]{6,16}$/.test(cid[1])) {
+        link("https://m.fang.com/fangjia/xiaoqu/" + code + "/" + cid[1] + ".html", "查看房天下小区房价页");
+      }
+      ["房天下", "我爱我家"].forEach(function (site, i) {
+        var term = "site:" + (i ? "5i5j.com " : "fang.com ") + (city || "") + " " + name + (i ? " 成交" : " 房价");
+        link("https://cn.bing.com/search?q=" + encodeURIComponent(term), "搜索" + site + (i ? "成交记录" : "挂牌价格"));
+      });
+      getJSON("/published-prices.json").then(function (rows) {
+        rows.forEach(function (row) {
+          if (row.city !== city || row.name !== name || (communityId && row.id !== communityId)) return;
+          sources.prepend(el("p", { text: periodLabel(row.month) + " · " + row.city + " " + row.name +
+            " · 房天下挂牌参考均价 " + row.value.toLocaleString() + " 元/㎡，仅供核对，非成交价。" }));
+        });
+      }).catch(function () { /* Source links remain usable offline from the price snapshot. */ });
+    }
+    if (!researchAvailable) {
+      researchAvailable = getJSON("/api/research/status").catch(function () { return {}; });
+    }
+    researchAvailable.then(function (status) {
+      if (!status.enabled || !slot.isConnected) return;
+      var panel = el("details", { class: "research" });
+      panel.open = expand || !!name;
+      panel.appendChild(el("summary", { text: "AI 趋势分析  /  " + (name || "按完整名称现查") }));
+      var form = el("form");
+      var fields = el("div", { class: "research-fields" });
+      function field(label, input) {
+        fields.appendChild(el("label", {}, [label, input]));
+        return input;
+      }
+      function number(label, value, max) {
+        return field(label, el("input", { type: "number", class: "ff-input", min: 1,
+          max: max, value: value, required: "" }));
+      }
+      var place = field("城市", el("select", { class: "ff-select" },
+        ["北京", "天津"].map(function (v) { return el("option", { text: v }); })));
+      place.value = city || "北京";
+      var query = field("小区全名（含分期）", el("input", { class: "ff-input", required: "",
+        value: name || "", minlength: 2, maxlength: 45, placeholder: "如南海家园七里" }));
+      var budget = number("总价上限 / 万", 400, 100000);
+      var area = number("最小面积 / ㎡", 90, 2000);
+      var rooms = number("居室数", 3, 12);
+      var url = el("input", { type: "url", class: "ff-input", "aria-label": "补充房价页",
+        placeholder: "可选 · 粘贴房天下手机端小区房价页链接", maxlength: 160 });
+      var run = el("button", { type: "submit", class: "btn", text: "查询公开来源并分析" });
+      var report = el("div", { class: "research-report", "aria-live": "polite" });
+      form.append(fields, url, el("p", { text: "提交后由 AI 分析小区和购房条件。请勿输入个人信息。核验通过的挂牌均价另存，成交样本单独展示。" }), run);
+      var settings = el("details",{class:"trend-options"},[
+        el("summary",{text:"调整购房条件与补充来源"}),form
+      ]);
+      settings.open = !name || name.length < 2;
+      panel.append(report, settings);
+      slot.prepend(panel);
+      var revision = 0;
+      form.oninput = function (e) {
+        revision++;
+        if (e.target === place || e.target === query) url.value = "";
+        report.textContent = "";
+      };
+      form.onsubmit = async function (event) {
+        event.preventDefault();
+        if (run.disabled) return;
+        var id = ++revision;
+        run.disabled = true;
+        report.textContent = "正在核对小区、挂牌参考价和成交样本…";
+        try {
+          var key = JSON.stringify({city:place.value,name:query.value.trim(),budget:+budget.value,
+            area:+area.value,rooms:+rooms.value,url:url.value.trim()});
+          var entry = analysisCache.get(key);
+          if (!entry || (entry.done && (!event.auto || Date.now()-entry.time>600000 || Date.now()>=entry.expires))) {
+            entry = {time:Date.now()};
+            entry.request = fetch("/api/research",{method:"POST",body:key,
+              headers:{"Content-Type":"application/json","X-Shikar":"research"}})
+              .then(function(r){return r.json();}).then(function(data){
+                entry.done=true;
+                entry.expires=(data.analysis_at+86400)*1000;
+                if (!data.analysis) analysisCache.delete(key);
+                return data;
+              }).catch(function(e){analysisCache.delete(key);throw e;});
+            analysisCache.set(key,entry);
+          }
+          var reused = entry.done;
+          var data = await entry.request;
+          if (id !== revision) return;
+          if (data.error) {
+            report.textContent = data.error || "调研暂不可用";
+            return;
+          }
+          report.textContent = "";
+          if (data.trend) report.append(trendView(data.trend));
+          if (data.horizons && data.horizons.length) {
+            report.append(el("p",{class:"trend-periods",text:data.horizons.map(function(h){
+              return h.label+"  "+fmtSigned(h.pct,2)+"%";
+            }).join("　")}));
+          }
+          if (data.monthly && data.monthly.length) {
+            var historyBox = el("details",{class:"trend-options"},[
+              el("summary",{text:"挂牌月价 · "+data.monthly.length+" 期 · 截至 "+periodLabel(data.monthly[data.monthly.length-1][0])})
+            ]);
+            var rows = el("div",{class:"month-prices"});
+            data.monthly.slice().reverse().forEach(function(m){
+              rows.append(el("div",{},[periodLabel(m[0]),el("b",{text:m[1].toLocaleString()+" 元/㎡"})]));
+            });
+            historyBox.append(rows);
+            report.append(historyBox);
+          }
+          if (data.analysis_at) {
+            report.append(el("small",{text:(data.analysis_cached || reused ? "AI 缓存 · " : "AI 新分析 · ") +
+              new Date(data.analysis_at*1000).toLocaleString("zh-CN") + " 生成 · 24 小时有效"}));
+          }
+          var reading = el("div",{class:"trend-reading"});
+          periodText(data.analysis || "AI 暂不可用，请参考以上数据。").split(/\n+/).forEach(function(line){
+            var match = line.trim().match(/^[「【]?(走势|证据|下一步)[」】]?\s*[：:]?\s*(.+)$/);
+            if (!line.trim()) return;
+            if (match && match[1] === "证据" && data.trend) {
+              match[2] = "共 " + data.trend.points.length + " 期周价，" +
+                (data.trend.change == null ? "缺少四周前同口径对照。" : "已按四周前对应周计算变化。") +
+                (data.sold_sample ? "成交筛选样本另列。" : "暂无成交样本，挂牌价不代表成交价。");
+            }
+            reading.append(match ? el("p",{},[el("b",{text:match[1]}),match[2]]) : el("p",{text:line}));
+          });
+          report.append(reading);
+          report.append(el("small",{text:data.city+" · "+data.name+"　"+data.status}));
+          function source(link, label) {
+            var dest = new URL(link);
+            if (dest.protocol !== "https:" || !["m.fang.com","bj.5i5j.com","tj.5i5j.com"].includes(dest.hostname)) return;
+            report.appendChild(el("a", { href: dest.href, rel: "noopener noreferrer", target: "_blank", text: label + " ↗" }));
+          }
+          var price = data.listing, sold = data.sold_sample;
+          if (price) source(price.url, "房天下 · " + periodLabel(price.month) + " 挂牌参考均价 " +
+            price.value.toLocaleString() + " 元/㎡ · 核验于 " + new Date(price.checked * 1000).toLocaleDateString());
+          if (sold) source(sold.url, "我爱我家存档 · " + sold.observed + " · " + sold.filter +
+            " · " + sold.n + " 套成交中位数 " + sold.median_wan + " 万元");
+        } catch (err) {
+          if (id === revision) report.textContent = "连接失败，请稍后重试。";
+        } finally { run.disabled = false; }
+      };
+      if (name && name.trim().length>=2) form.onsubmit({auto:true,preventDefault:function(){}});
+    });
+    return slot;
+  }
+
   function renderCatalog() {
     appEl.innerHTML = "";
 
@@ -955,14 +1165,17 @@
         el("div", { class: "eyebrow", text: "01 / COMMUNITY EXPLORER" }),
         el("div", { class: "find-head-row" }, [
           el("div", {}, [
-            el("h1", { class: "find-title", text: "围绕生活，找到一个小区。" }),
-            el("p", { class: "find-sub", text: "地铁沿线与参考均价，把重要的偏好放在一起。" }),
+            el("h1", { class: "find-title", text: "小区行情" }),
+            el("p", { class: "find-sub", text: "搜索完整小区名，自动核价并分析周度走势。请勿输入个人信息。" }),
           ]),
           el("a", { class: "catalog-entry", href: "#/", text: "← 返回总览" }),
         ]),
       ])
     );
 
+    var search = heroSearchForm();
+    search.querySelector("input").value = findState.q;
+    appEl.querySelector(".find-head").append(search);
     // —— 搜索词提示条（F-01）：有词时显示「搜索：XX」并可清空 ——
     var qHintSlot = el("div", { class: "find-qhint-slot" });
     appEl.appendChild(qHintSlot);
@@ -1050,7 +1263,7 @@
       if (findState.priceMin || findState.priceMax) {
         items.push(["price", (findState.priceMin || "不限") + "–" + (findState.priceMax || "不限") + " 元/㎡"]);
       }
-      if (findState.priceWeek) items.push(["priceweek", "期次：" + findState.priceWeek]);
+      if (findState.priceWeek) items.push(["priceweek", "期次：" + periodLabel(findState.priceWeek)]);
       if (findState.lines.length || findState.station) {
         var mode = findState.subwayMode === "line"
           ? "距线路" : (findState.station ? stationNameOf(findState.station) : "距站");
@@ -1145,9 +1358,9 @@
       // 期次口径（P1-03）：可切换「全部期次」或单期，明确价格比较口径。
       if (periods.length > 1 || (periods.length === 1 && periods[0].week)) {
         var periodSel = el("select", { class: "find-period-select", "aria-label": "价格期次" });
-        periodSel.appendChild(el("option", { value: "", text: "全部期次（价格各不相同期，标注见各行）" }));
+        periodSel.appendChild(el("option", { value: "", text: "全部月份（周价按周一标注）" }));
         periods.forEach(function (p) {
-          var o = el("option", { value: p.week, text: p.week + " · " + p.communities + " 个小区" });
+          var o = el("option", { value: p.week, text: periodLabel(p.week) + " · " + p.communities + " 个小区" });
           if (p.week === findState.priceWeek) o.selected = true;
           periodSel.appendChild(o);
         });
@@ -1159,6 +1372,9 @@
         bar.appendChild(periodSel);
       }
       resultHost.appendChild(bar);
+      var exact = items.filter(function(it){return it.name === findState.q;});
+      var inferred = exact.length===1 ? exact[0].id.split("|")[0] : "";
+      resultHost.prepend(researchPanel(findState.city || inferred || "北京", findState.q, !items.length));
 
       if (items.length === 0) {
         resultHost.appendChild(
@@ -1210,7 +1426,7 @@
       if (srcWeek) {
         periodNode = el("span", {
           class: "fr-period" + (it.price_is_current ? "" : " fr-period-hist"),
-          text: "价源：" + srcWeek + (it.price_source ? " · " + it.price_source : "") + (it.price_is_current ? "" : "（历史）"),
+          text: "价源：" + periodLabel(srcWeek) + (it.price_source ? " · " + it.price_source : "") + (it.price_is_current ? "" : "（历史）"),
         });
       }
       var href = "#/xiaoqu/" + encodeURIComponent(it.id);
@@ -1626,6 +1842,7 @@
         navStackRetitle(currentHash(), detail && detail.name);
         appEl.appendChild(navBackLink());
         appEl.appendChild(renderDetailHead(detail, series));
+        appEl.appendChild(researchPanel(detail.city, detail.name, false, detail.id));
         var compareNode = renderTwoPeriodCompare(series);
         if (compareNode) appEl.appendChild(compareNode);
         appEl.appendChild(renderSeriesSection(series));
@@ -1742,7 +1959,7 @@
         priceWeek
           ? el("span", {
               class: "metric-period" + (priceIsCurrent ? "" : " hist"),
-              text: " · " + priceWeek + (priceIsCurrent ? "" : "（历史）"),
+              text: " · " + periodLabel(priceWeek) + (priceIsCurrent ? "" : "（历史）"),
             })
           : null,
       ]),
@@ -1787,8 +2004,8 @@
     }
 
     var aria =
-      (a.week || "") + " 均价 " + fmtNum(pa, 0) + " 元/㎡ → " +
-      (b.week || "") + " 均价 " + fmtNum(pb, 0) + " 元/㎡，约 " + changeText;
+      periodLabel(a.week) + " 均价 " + fmtNum(pa, 0) + " 元/㎡ → " +
+      periodLabel(b.week) + " 均价 " + fmtNum(pb, 0) + " 元/㎡，约 " + changeText;
 
     var section = el("section", { class: "section compare" });
     section.appendChild(el("h2", { text: "两期对比" }));
@@ -1797,7 +2014,7 @@
 
     function point(rec, price, cls) {
       return el("div", { class: "compare-point " + cls }, [
-        el("span", { class: "cp-week", text: rec.week || "—" }),
+        el("span", { class: "cp-week", text: periodLabel(rec.week) || "—" }),
         el("span", { class: "cp-price" }, [
           document.createTextNode("¥" + fmtNum(price, 0)),
           el("span", { class: "cp-unit", text: " 元/㎡" }),
@@ -1860,7 +2077,7 @@
         readoutItem("参考均价", fmtNum(r.price, 0), " 元/㎡"),
         readoutItem("较4周前", mom, ""),
         readoutItem("在售套数", r.supply == null ? "—" : String(r.supply), " 套"),
-        readoutItem("数据周", r.week || "—", ""),
+        readoutItem("期次", periodLabel(r.week) || "—", ""),
       ]));
       section.appendChild(el("p", {
         class: "readout-note",
@@ -1980,7 +2197,7 @@
                 "温度 " + fmtNum(it.temperature, 1) + " · " + (it.stage || "—") +
                 " · " + fmtNum(it.latest_price, 0) + " 元/㎡",
             }),
-            el("span", { class: "similar-reason", text: sim.reason(it, ctx) }),
+            el("span", { class: "similar-reason", text: periodText(sim.reason(it, ctx)) }),
           ])
         );
       });
@@ -2365,6 +2582,501 @@
   }
 
   // -------------------------------------------------------------------------
+  // 房价看板（#/prices）：单期截面读数，不做趋势 / 温度 / 阶段
+  // -------------------------------------------------------------------------
+  /** 城市必选（不做「全部城市」合并中位价）。 */
+  var PD_CITIES = ["北京", "天津"];
+
+  /** 解析简单查询串（不做 catalog 那套业务语义）；同名键取首个。 */
+  function parseSimpleQuery(queryStr) {
+    var out = {};
+    if (!queryStr) return out;
+    function safeDecode(s) {
+      try { return decodeURIComponent(s); } catch (e) { return s; }
+    }
+    queryStr.split("&").forEach(function (pair) {
+      if (!pair) return;
+      var eq = pair.indexOf("=");
+      var k = safeDecode(eq < 0 ? pair : pair.slice(0, eq));
+      var v = safeDecode((eq < 0 ? "" : pair.slice(eq + 1)).replace(/\+/g, " "));
+      if (k && out[k] === undefined) out[k] = v;
+    });
+    return out;
+  }
+
+  /** 占比（固定 1 位小数）；分母为 0 时返回「—」。 */
+  function pdPct(part, total) {
+    if (!total) return "—";
+    return ((Number(part) / Number(total)) * 100).toFixed(1) + "%";
+  }
+
+  /** 环比分数（-0.0062）→「−0.62%」；null →「—」。 */
+  function pdMom(v) {
+    if (v === null || v === undefined || isNaN(Number(v))) return "—";
+    return fmtSigned(Number(v) * 100, 2) + "%";
+  }
+
+  function pdSourceLabel(source) {
+    return source === "lianjia2019" ? "链家 2019 历史" : "房天下 2026 快照";
+  }
+
+  /** KPI 卡片：标题、主值、样本量/口径副注。 */
+  function pdKpiCard(key, title, valueNode, note) {
+    return el("div", { class: "pd-kpi", "data-kpi": key }, [
+      el("div", { class: "pd-kpi-k", text: title }),
+      el("div", { class: "pd-kpi-v", id: "pd-kpi-" + key }, [valueNode]),
+      el("div", { class: "pd-kpi-n", text: note || "" }),
+    ]);
+  }
+
+  /** 六档价格带竖向 SVG 条形图；每档都有文字数值，不只靠颜色。 */
+  function pdBandChart(bands, priced) {
+    var W = 360, H = 196;
+    var padL = 6, padR = 6, padT = 20, padB = 40;
+    var plotW = W - padL - padR;
+    var plotH = H - padT - padB;
+    var step = plotW / bands.length;
+    var barW = step * 0.56;
+    var max = 0;
+    bands.forEach(function (b) { if (b.n > max) max = b.n; });
+    if (max <= 0) max = 1;
+
+    var summary = bands.map(function (b) { return b.label + " " + b.n + " 个"; }).join("，");
+    var svg = svgEl("svg", {
+      viewBox: "0 0 " + W + " " + H, role: "img",
+      "aria-label": "价格带分布：" + summary,
+      class: "pd-band-svg",
+    });
+
+    bands.forEach(function (b, i) {
+      var h = (b.n / max) * plotH;
+      var x = padL + step * i + (step - barW) / 2;
+      var y = padT + plotH - h;
+      var bar = svgEl("rect", {
+        x: x, y: y, width: barW, height: h,
+        rx: 3, fill: b.n > 0 ? "#d2aa6d" : "rgba(245,239,227,0.12)",
+        class: "pd-band-bar",
+      });
+      bar.appendChild(svgEl("title"));
+      bar.lastChild.textContent = b.label + "：" + b.n + " 个";
+      svg.appendChild(bar);
+
+      var count = svgEl("text", {
+        x: x + barW / 2, y: y - 5, fill: "#f5efe3",
+        "font-size": "11", "font-weight": "700", "text-anchor": "middle",
+      });
+      count.textContent = String(b.n);
+      svg.appendChild(count);
+
+      var label = svgEl("text", {
+        x: x + barW / 2, y: H - 20, fill: "#8f8b83",
+        "font-size": "10", "text-anchor": "middle",
+      });
+      label.textContent = b.label;
+      svg.appendChild(label);
+
+      var share = svgEl("text", {
+        x: x + barW / 2, y: H - 7, fill: "#8f8b83",
+        "font-size": "9", "text-anchor": "middle",
+      });
+      share.textContent = pdPct(b.n, priced);
+      svg.appendChild(share);
+    });
+    return svg;
+  }
+
+  /** 价格样本 <10 时的六行计数表（不画分布图）。 */
+  function pdBandTable(bands, priced) {
+    var wrap = el("div", { class: "pd-band-table" });
+    bands.forEach(function (b) {
+      wrap.appendChild(
+        el("div", { class: "pd-band-row" }, [
+          el("span", { class: "pd-band-label", text: b.label }),
+          el("span", { class: "pd-band-count", text: String(b.n) }),
+          el("span", { class: "pd-band-share", text: pdPct(b.n, priced) }),
+        ])
+      );
+    });
+    return wrap;
+  }
+
+  function renderPrices(queryStr) {
+    var parsed = parseSimpleQuery(queryStr);
+    var state = {
+      city: parsed.city || "北京",
+      district: parsed.district || "",
+    };
+    var initialNotice = "";
+    if (PD_CITIES.indexOf(state.city) < 0) {
+      initialNotice = "已忽略无效筛选：城市回退为北京。";
+      state.city = "北京";
+      state.district = "";
+    }
+
+    appEl.innerHTML = "";
+    var page = el("div", { class: "pd-page" });
+    var head = el("header", { class: "pd-head" }, [
+      el("div", { class: "pd-kicker", text: "02 / PRICE BOARD" }),
+      el("h1", { class: "pd-title", text: "房价看板" }),
+      el("div", { class: "pd-meta", id: "pd-meta", text: "正在加载期次…" }),
+      el("p", {
+        class: "pd-sub",
+        text: "挂牌参考均价，非成交价 · 仅本期截面，不构成趋势判断",
+      }),
+    ]);
+    var noticeHost = el("div", { class: "pd-notice-slot" });
+    var filterHost = el("div", { class: "pd-filters", id: "pd-filters" });
+    var bodyHost = el("div", { class: "pd-body" });
+    page.appendChild(head);
+    page.appendChild(noticeHost);
+    page.appendChild(filterHost);
+    page.appendChild(bodyHost);
+    appEl.appendChild(page);
+
+    function showNotice(text) {
+      noticeHost.innerHTML = "";
+      if (text) noticeHost.appendChild(el("div", { class: "pd-notice", text: text }));
+    }
+
+    function syncUrl() {
+      try {
+        var target = "#/prices" + buildQuery({ city: state.city, district: state.district });
+        history.replaceState(null, "", target);
+        navStackReplaceTop(target);
+      } catch (e) { /* 历史 API 不可用时不影响功能 */ }
+    }
+
+    function paintFilters(data) {
+      filterHost.innerHTML = "";
+      var citySel = el("select", { class: "pd-select", id: "pd-city", "aria-label": "城市" });
+      PD_CITIES.forEach(function (c) {
+        citySel.appendChild(el("option", { value: c, text: c }));
+      });
+      citySel.value = state.city;
+      citySel.addEventListener("change", function () {
+        state.city = citySel.value;
+        state.district = "";
+        syncUrl();
+        load();
+      });
+
+      var districtSel = el("select", {
+        class: "pd-select", id: "pd-district", "aria-label": "行政区",
+      });
+      districtSel.appendChild(el("option", { value: "", text: "全部区" }));
+      var names = (data && data.available_districts) || [];
+      names.forEach(function (name) {
+        districtSel.appendChild(el("option", { value: name, text: name }));
+      });
+      // 区名存在但本期 0 样本（如 2019-only 区）：保留筛选并显示区级空态。
+      if (state.district && names.indexOf(state.district) < 0 && data && data.district_known) {
+        districtSel.appendChild(
+          el("option", { value: state.district, text: state.district + "（本期无样本）" })
+        );
+      }
+      districtSel.value = state.district;
+      districtSel.addEventListener("change", function () {
+        state.district = districtSel.value;
+        syncUrl();
+        load();
+      });
+
+      filterHost.appendChild(
+        el("div", { class: "pd-field" }, [el("label", { text: "城市" }), citySel])
+      );
+      filterHost.appendChild(
+        el("div", { class: "pd-field" }, [el("label", { text: "行政区" }), districtSel])
+      );
+    }
+
+    function paintEmptyBody(data, text) {
+      bodyHost.innerHTML = "";
+      bodyHost.appendChild(
+        el("div", { class: "pd-empty" }, [
+          el("div", { class: "pd-empty-title", text: text }),
+          el("div", {
+            class: "pd-empty-note",
+            text: "本期只统计该期有记录的小区；全库其余小区仅有 2019 历史快照，不参与本期。",
+          }),
+        ])
+      );
+      if (state.district) {
+        var clear = el("button", { class: "pd-btn", type: "button", text: "清除区筛选" });
+        clear.addEventListener("click", function () {
+          state.district = "";
+          syncUrl();
+          load();
+        });
+        bodyHost.lastChild.appendChild(clear);
+      }
+    }
+
+    function paintBody(data) {
+      var metaEl = document.getElementById("pd-meta");
+      if (metaEl) {
+        metaEl.textContent = data && data.week
+          ? "房价月份：" + periodLabel(data.week,"month") + " · " + pdSourceLabel(data.source)
+          : "本期数据未就绪";
+      }
+      weekEl.textContent = data && data.week ? "数据月份 " + periodLabel(data.week,"month") : "";
+
+      if (!data || !data.week) {
+        paintEmptyBody(data, "该城市本期无任何指标记录。");
+        return;
+      }
+      if (state.district && data.district_known && data.coverage.n === 0) {
+        paintEmptyBody(
+          data,
+          state.district + " 在 " + periodLabel(data.week) + " 无本期样本；该区仅有 2019 历史快照，本期不作跨期比较。"
+        );
+        return;
+      }
+
+      bodyHost.innerHTML = "";
+      var cov = data.coverage || {};
+      var kpi = data.kpi || {};
+      var n = cov.n || 0;
+      var priced = cov.priced || 0;
+      var withMom = cov.with_mom || 0;
+      var withSupply = cov.with_supply || 0;
+
+      // —— KPI 五卡 ——
+      var kpis = el("div", { class: "pd-kpis" }, [
+        pdKpiCard("cover", "覆盖小区数", document.createTextNode(String(n)), "本期有指标行"),
+        pdKpiCard("priced", "有价小区数", document.createTextNode(String(priced)), "覆盖 " + n + " 个小区中"),
+        pdKpiCard("price", "价格中位数",
+          kpi.median_price === null || kpi.median_price === undefined
+            ? document.createTextNode("—")
+            : el("span", {}, [
+                document.createTextNode(fmtNum(kpi.median_price, 0)),
+                el("span", { class: "pd-kpi-unit", text: " 元/㎡" }),
+              ]),
+          kpi.median_price === null || kpi.median_price === undefined ? "本期无有效价格样本" : "n = " + priced),
+        pdKpiCard("mom", "近月环比中位数",
+          document.createTextNode(pdMom(kpi.median_mom)),
+          withMom > 0 ? "n = " + withMom + " 个小区可比" : "本期无可比环比"),
+        pdKpiCard("supply", "在售套数",
+          kpi.supply_sum === null || kpi.supply_sum === undefined
+            ? document.createTextNode("—")
+            : el("span", {}, [
+                document.createTextNode(fmtNum(kpi.supply_sum, 0) + " 套"),
+              ]),
+          kpi.supply_sum === null || kpi.supply_sum === undefined
+            ? "源站未提供在售套数"
+            : "中位 " + fmtNum(kpi.supply_median, 0) + " 套 · n = " + withSupply),
+      ]);
+      bodyHost.appendChild(kpis);
+
+      // —— 覆盖率双分母（区筛选时分母收窄到该区）——
+      var allTotal = cov.all || 0;
+      var snapTotal = cov.snapshot || 0;
+      var scopeLabel = state.district ? "该区" : "全库";
+      bodyHost.appendChild(
+        el("div", { class: "pd-coverage", id: "pd-coverage" }, [
+          el("div", { class: "pd-cov-main", text: "本期覆盖 " + n + " / " + scopeLabel + " " + allTotal + "（" + pdPct(n, allTotal) + "）" }),
+          el("div", { class: "pd-cov-sub", text: n + " / 2026 快照 " + snapTotal + "（" + pdPct(n, snapTotal) + "）" }),
+          el("div", {
+            class: "pd-cov-note",
+            text: allTotal > n
+              ? scopeLabel + "其余 " + (allTotal - n) + " 个小区不在本期样本中（多为 2019 历史存量），不参与本期。"
+              : "本期覆盖" + (state.district ? "该区" : "全库") + "小区。",
+          }),
+        ])
+      );
+
+      // —— 价格带分布 ——
+      var bands = data.bands || [];
+      var bandSection = el("section", { class: "pd-section", id: "pd-bands" }, [
+        el("div", { class: "pd-section-head" }, [
+          el("h2", { class: "pd-section-title", text: "价格带分布" }),
+          el("span", { class: "pd-section-note", text: "本期有价样本 " + priced + " 个 · 万元/㎡" }),
+        ]),
+      ]);
+      if (priced < 10) {
+        bandSection.appendChild(
+          el("p", { class: "pd-note", text: "样本 " + priced + "（<10），仅列读数，不画分布。" })
+        );
+        bandSection.appendChild(pdBandTable(bands, priced));
+      } else {
+        bandSection.appendChild(el("div", { class: "pd-band-chart" }, [pdBandChart(bands, priced)]));
+      }
+      bandSection.appendChild(
+        el("p", { class: "pd-note", text: "仅描述本期截面，不构成趋势判断。" })
+      );
+      bodyHost.appendChild(bandSection);
+
+      // —— 区级对比 ——
+      var districts = data.districts || [];
+      var districtSection = el("section", { class: "pd-section", id: "pd-districts" }, [
+        el("div", { class: "pd-section-head" }, [
+          el("h2", { class: "pd-section-title", text: "区级对比" }),
+          el("span", { class: "pd-section-note", text: "按区中位价降序 · 未分区小区不参与排行" }),
+        ]),
+      ]);
+      if (districts.length < 2) {
+        districtSection.appendChild(
+          el("p", { class: "pd-note", text: "区数不足 2 个，仅列读数。" })
+        );
+        districts.forEach(function (d) {
+          districtSection.appendChild(
+            el("div", { class: "pd-band-row" }, [
+              el("span", { class: "pd-band-label", text: d.district }),
+              el("span", { class: "pd-band-count", text: fmtNum(d.median_price, 0) }),
+              el("span", { class: "pd-band-share", text: "n=" + d.n }),
+            ])
+          );
+        });
+      } else {
+        var maxPrice = 0;
+        districts.forEach(function (d) {
+          if (d.median_price > maxPrice) maxPrice = d.median_price;
+        });
+        var list = el("div", { class: "pd-districts" });
+        districts.forEach(function (d) {
+          var width = maxPrice > 0 ? Math.max(2, (d.median_price / maxPrice) * 100) : 0;
+          var href = "#/catalog" + buildQuery({
+            city: state.city, district: d.district, price_week: data.week,
+          });
+          var row = el("a", {
+            class: "pd-district-row" + (d.insufficient ? " insuff" : ""),
+            href: href,
+            "aria-label": d.district + " 中位价 " + fmtNum(d.median_price, 0) +
+              " 元每平米，样本 " + d.n + " 个" + (d.insufficient ? "，覆盖不足" : "") + "，打开小区目录",
+          }, [
+            el("span", { class: "pd-dname" }, [
+              document.createTextNode(d.district),
+              d.insufficient ? el("span", { class: "pd-insuff", text: "覆盖不足" }) : null,
+            ]),
+            el("span", { class: "pd-dbar-wrap" }, [
+              el("span", { class: "pd-dbar", style: "width:" + width.toFixed(1) + "%" }),
+            ]),
+            el("span", { class: "pd-dval", text: fmtNum(d.median_price, 0) }),
+            el("span", { class: "pd-dn", text: "n=" + d.n }),
+          ]);
+          list.appendChild(row);
+        });
+        districtSection.appendChild(list);
+        districtSection.appendChild(
+          el("p", { class: "pd-note", text: "样本 <10 的区标记「覆盖不足」并置底，不参与主排序结论；点击区行进入本期小区目录。" })
+        );
+      }
+      bodyHost.appendChild(districtSection);
+
+      // —— 板块近月环比榜 ——
+      var plates = data.plates || { min_sample: 10, qualified: 0, rising: [], falling: [] };
+      var plateSection = el("section", { class: "pd-section", id: "pd-plates" }, [
+        el("div", { class: "pd-section-head" }, [
+          el("h2", { class: "pd-section-title", text: "板块近月环比榜" }),
+          el("span", {
+            class: "pd-section-note",
+            text: "最小样本 " + plates.min_sample + " · 合格板块 " + plates.qualified + " 个",
+          }),
+        ]),
+      ]);
+      if (!plates.qualified) {
+        plateSection.appendChild(
+          el("p", { class: "pd-note", text: "本期没有满足最小样本（" + plates.min_sample + "）的板块。" })
+        );
+      } else {
+        var cols = el("div", { class: "pd-plates" });
+        cols.appendChild(pdPlateColumn("环比为正", "up", plates.rising,
+          "本期没有环比为正的合格板块（全部为跌）。"));
+        cols.appendChild(pdPlateColumn("环比为负", "down", plates.falling,
+          "本期没有环比为负的合格板块（全部为正）。"));
+        plateSection.appendChild(cols);
+      }
+      plateSection.appendChild(
+        el("p", { class: "pd-note", text: "板块内近月环比中位数（源站两月口径），不是趋势判断。" })
+      );
+      bodyHost.appendChild(plateSection);
+
+      // —— 口径块 ——
+      bodyHost.appendChild(pdNotes(data));
+    }
+
+    function pdPlateColumn(title, dir, items, emptyText) {
+      var col = el("div", { class: "pd-plate-col" }, [
+        el("div", { class: "pd-plate-title" }, [
+          el("span", { class: "pd-dot pd-dot-" + dir }),
+          document.createTextNode(title),
+        ]),
+      ]);
+      if (!items || !items.length) {
+        col.appendChild(el("div", { class: "pd-board-empty", text: emptyText }));
+        return col;
+      }
+      var list = el("ul", { class: "pd-plate-list" });
+      items.forEach(function (item) {
+        list.appendChild(
+          el("li", { class: "pd-plate-item" }, [
+            el("span", { class: "pd-plate-name", text: item.plate }),
+            el("span", { class: "pd-plate-val " + (dir === "up" ? "up" : "down"), text: pdMom(item.median_mom) }),
+            el("span", { class: "pd-plate-n", text: "n=" + item.n }),
+          ])
+        );
+      });
+      col.appendChild(list);
+      return col;
+    }
+
+    function pdNotes(data) {
+      var items = [
+        "房价月份：" + periodLabel(data.week,"month") + "；来源：" + pdSourceLabel(data.source) + "。",
+        "价格为源站挂牌参考均价，非成交价。",
+        "近月环比为源站两月对比口径，不是趋势判断。",
+        "环比未剔除极端值，以中位数与最小样本门槛降低单点影响。",
+        "本期只统计该期有记录的小区；全库其余小区仅有 2019 历史快照，不参与本期。",
+        "温度/阶段需要至少 3 期可比数据，本页不展示。",
+        "区/板块为空的小区计入读数与分布，不参与区/板块排行。",
+        "仅描述本期截面，不构成投资建议。",
+      ];
+      var box = el("section", { class: "pd-notes", id: "pd-notes" }, [
+        el("h2", { class: "pd-section-title", text: "口径说明" }),
+      ]);
+      var ul = el("ul", { class: "pd-note-list" });
+      items.forEach(function (t) { ul.appendChild(el("li", { text: t })); });
+      box.appendChild(ul);
+      return box;
+    }
+
+    function load() {
+      bodyHost.innerHTML = "";
+      bodyHost.appendChild(stateNode("loading", "正在加载房价看板…"));
+      var params = { city: state.city };
+      if (state.district) params.district = state.district;
+      getJSON("/api/price-board" + buildQuery(params))
+        .then(function (data) {
+          // 区名在库中不存在：回退「全部」并提示；区存在但本期 0 样本保留空态。
+          if (data && data.district_known === false && state.district) {
+            state.district = "";
+            syncUrl();
+            showNotice("已忽略无效筛选：该区不存在，已显示全部区。");
+            load();
+            return;
+          }
+          paintFilters(data);
+          paintBody(data);
+        })
+        .catch(function (err) {
+          bodyHost.innerHTML = "";
+          bodyHost.appendChild(
+            el("div", { class: "pd-error" }, [
+              el("div", { text: "加载失败：" + err.message }),
+              el("button", {
+                class: "pd-btn", type: "button", text: "重试",
+                onclick: function () { load(); },
+              }),
+            ])
+          );
+        });
+    }
+
+    showNotice(initialNotice);
+    syncUrl();
+    load();
+  }
+
+  // -------------------------------------------------------------------------
   // 返回栈（F-02）：只记「站内来路」，用于按来路返回
   // -------------------------------------------------------------------------
   // 只存 hash + 标题（不存内容），落在 sessionStorage：同标签页内有效、新标签页不串。
@@ -2390,6 +3102,7 @@
 
   /** 从 hash 推页面标题；小区详情名要等接口返回后再回填（见 navStackRetitle）。 */
   function hashTitle(hash) {
+    if (hash.indexOf("#/prices") === 0) return "房价看板";
     if (hash.indexOf("#/catalog") === 0) return "小区目录";
     if (hash.indexOf("#/xiaoqu/") === 0) return "小区详情";
     if (typeof POI_CFG !== "undefined") {
@@ -2488,6 +3201,7 @@
     var qIdx = path.indexOf("?");
     var queryStr = "";
     if (qIdx >= 0) { queryStr = path.slice(qIdx + 1); path = path.slice(0, qIdx); }
+    if (path === "/prices") return { name: "prices", query: queryStr };
     if (path === "/catalog") return { name: "catalog", query: queryStr };
     if (path === "/schools") return { name: "schools" };
     if (path === "/hospitals") return { name: "hospitals" };
@@ -2503,8 +3217,12 @@
     var hash = currentHash();
     navStackSync(hash);
     renderedHash = hash;
+    // 顶栏周次只属于 home / prices：进入其他页面时清空，避免残留上一页的期次。
+    if (r.name !== "home" && r.name !== "prices") weekEl.textContent = "";
     if (r.name === "home") {
       renderOverview();
+    } else if (r.name === "prices") {
+      renderPrices(r.query);
     } else if (r.name === "catalog") {
       applyFindQuery(r.query);
       renderCatalog();

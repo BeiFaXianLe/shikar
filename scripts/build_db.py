@@ -217,6 +217,20 @@ def main():
         add_xq(xid, r["city"], r["district"], r.get("plate") or None, r["xiaoqu_name"], to_int(r.get("built_year")))
         metrics.append((xid, (r["week"] or "").strip(), to_float(r["price"]), to_int(r.get("supply"))))
 
+    # 旧行可能没有分区。仅回填同 ID、同名称、同板块且来源一致的空值。
+    # 不改变历史价格、匹配键、非空分区；冲突时保留空值供核对。
+    districts = {}
+    for r in cur:
+        xid = f'{r["city"]}|{r["xiaoqu_id"]}'
+        meta = xiaoqu[xid]
+        district = (r.get("district") or "").strip()
+        if (not meta["district"] and district and r.get("plate")
+                and r["plate"] == meta["plate"] and r["xiaoqu_name"] == meta["name"]):
+            districts.setdefault(xid, set()).add(district)
+    for xid, values in districts.items():
+        if len(values) == 1:
+            xiaoqu[xid]["district"] = next(iter(values))
+
     # 2019 历史
     matched = 0
     for r in rows2019:
