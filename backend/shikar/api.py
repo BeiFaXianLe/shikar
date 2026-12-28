@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import baidu, catalog, commute, overview, storage, subway
+from . import baidu, catalog, commute, overview, priceboard, storage, subway
 
 __all__ = ["create_server", "make_handler"]
 
@@ -360,6 +360,17 @@ def _route(
         district = _first(qs, "district")
         return 200, overview.compute_overview(conn, city=city, district=district)
 
+    # /api/price-board  （房价看板：城市 + 最新有价周的单期截面）
+    if path == "/api/price-board":
+        city = _first(qs, "city")
+        if city is None:
+            return 400, {"error": "缺少必填参数: city"}
+        district = _first(qs, "district")
+        try:
+            return 200, priceboard.compute_price_board(conn, city, district)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+
     # /api/districts  （「城市—区」列表，供首页区下拉）
     if path == "/api/districts":
         city = _first(qs, "city")
@@ -583,6 +594,10 @@ def make_handler(
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
@@ -598,6 +613,10 @@ def make_handler(
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
@@ -631,6 +650,8 @@ def make_handler(
             同一连接导致事务交叉；其余接口只做本地 DB 读，继续在共用锁内串行。
             """
             path = urlsplit(self.path).path
+            if path == "/api/research/status" and (self._private_research() or self._public_research()):
+                return self._send_json(200, {"enabled": True})
             if not path.startswith("/api/"):
                 self._serve_static(path)
                 return
@@ -656,7 +677,53 @@ def make_handler(
             self._send_json(405, {"error": f"方法不允许: {self.command}"})
 
         # 显式覆盖常见写方法，均返回 405（而非 http.server 的 501 HTML）。
-        do_POST = _method_not_allowed  # type: ignore[assignment]
+        def _private_research(self):
+            # Require a dedicated loopback listener even if a reverse proxy
+            # forwards requests to the public listener with a forged Host.
+            host = f"127.0.0.1:{self.server.server_port}"
+            return (os.getenv("SHIKAR_ENABLE_RESEARCH") == "1"
+                    and self.server.server_address[0] == "127.0.0.1"
+                    and self.client_address[0] == "127.0.0.1"
+                    and self.headers.get_all("Host") == [host])
+
+        def _public_research(self):
+            host = os.getenv("SHIKAR_RESEARCH_HOST", "")
+            return bool(host and self.headers.get_all("Host") == [host]
+                        and self.server.server_address[0] == "0.0.0.0"
+                        and host.endswith(f":{self.server.server_port}"))
+
+        def do_POST(self):
+            public = self._public_research()
+            if self.path != "/api/research" or not (public or self._private_research()):
+                return self._method_not_allowed()
+            expected = "http://" + self.headers["Host"]
+            if (self.headers.get_all("Origin") != [expected]
+                    or self.headers.get_all("X-Shikar") != ["research"]
+                    or self.headers.get_content_type() != "application/json"
+                    or "Transfer-Encoding" in self.headers
+                    or len(self.headers.get_all("Content-Length", [])) != 1):
+                return self._send_json(403, {"error": "请求被拒绝"})
+            from .research import RateLimited, research, validated
+            try:
+                self.connection.settimeout(10)
+                length = int(self.headers["Content-Length"])
+                if not 0 < length <= 2048:
+                    raise ValueError()
+                task = json.loads(self.rfile.read(length))
+                validated(task)
+            except (ValueError, RecursionError, OSError):
+                return self._send_json(400, {"error": "请检查小区名称、购房条件和房价页地址"})
+            try:
+                if public:
+                    report = research(task, address=self.client_address[0])
+                else:
+                    report = getattr(self.server, "research_handler", research)(task)
+            except RateLimited:
+                return self._send_json(429, {"error": "新分析限每个地址每小时 10 次，全站每天 100 次，间隔 4 秒。24 小时内的缓存仍可查询。"})
+            except Exception:
+                return self._send_json(503, {"error": "调研暂不可用，请稍后重试"})
+            self._send_json(200, report)
+
         do_PUT = _method_not_allowed  # type: ignore[assignment]
         do_PATCH = _method_not_allowed  # type: ignore[assignment]
         do_DELETE = _method_not_allowed  # type: ignore[assignment]

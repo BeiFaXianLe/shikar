@@ -247,3 +247,20 @@ def test_slice_urls_use_chinese_names_and_return_distinct_ids(tmp_path, monkeypa
     assert seen_ids[("1", "44")].isdisjoint(seen_ids[("987", "5499")])
 
 
+
+
+def test_district_from_explicit_label_or_matching_slice(tmp_path, monkeypatch):
+    output = tmp_path / "snapshot.csv"
+    monkeypatch.setattr(fetch_fang,"OUT",str(output))
+    monkeypatch.setattr(fetch_fang,"opener",lambda: object())
+    monkeypatch.setattr(fetch_fang.time,"sleep",lambda _: None)
+    page = (_html_with_items([1])
+            + _html_with_items([2]).replace("朝阳-望京-测试","亦庄")
+            + _html_with_items([3]).replace("朝阳-望京-测试","次渠"))
+    monkeypatch.setattr(fetch_fang,"get",lambda op,url,ref:
+                        page if "ajax" in url else _list_page_html(3,"大兴","亦庄"))
+    monkeypatch.setattr(sys,"argv",["fetch","--city","bj","--district","1","--plate","2"])
+    assert fetch_fang.main()==0
+    with output.open(encoding="utf-8-sig",newline="") as f:
+        assert [(r["district"],r["plate"]) for r in csv.DictReader(f)] == [
+            ("朝阳","望京-测试"),("大兴","亦庄"),("","次渠")]

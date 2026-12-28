@@ -22,8 +22,8 @@
     无可用行时为 ``None``；
   * ``count``：参与计算的小区数；
   * ``top_hot`` / ``top_cold``：分别按 ``temperature`` 降序 / 升序，各至多 5 条；
-  * ``top_rising`` / ``top_falling``：分别按 ``mom4`` 降序 / 升序，各至多 5 条，
-    且**只包含 ``mom4`` 非空的行**；
+  * ``top_rising`` / ``top_falling``：分别按可比温差正值降序 / 负值升序，各至多 5 条，
+    仅对当期有温差的至少两个样本排名；
   * ``readings``：**读数层**。门槛不达标的小区不给温度与趋势，但它们的真实价格
     不该跟着一起丢掉（docs/04 §0.4「不足则只给读数」），因此单独统计：
     ``with_price``（有任意价格读数的小区数）、``with_current_price``（其中价格属于
@@ -198,6 +198,8 @@ def compute_overview(
     current_period = _current_period(conn)
 
     # city -> 合格（temperature 非空）小区的榜单条目；另有总数与不足数。
+    price_rows = {}
+    changes = {}
     grouped: dict[str, list[dict]] = {}
     totals: dict[str, int] = {}
     insufficient: dict[str, int] = {}
@@ -246,6 +248,7 @@ def compute_overview(
                 rstat["current_prices"].append(priced["price"])
                 if priced.get("mom4") is not None:
                     rstat["current_moms"].append(priced["mom4"])
+                    price_rows.setdefault(city_name, []).append(_summary_item(xiaoqu, priced))
 
         idx = _latest_index(series)
         if idx is None:
@@ -264,7 +267,10 @@ def compute_overview(
         dst = delta_stats.setdefault(city_name, {"sums": [], "missing": 0})
         prev, gap = _prev_row(series, idx)
         if prev is not None and gap is not None and gap <= MAX_DELTA_GAP:
-            dst["sums"].append(row["temperature"] - prev["temperature"])
+            change = round(row["temperature"] - prev["temperature"], 1)
+            dst["sums"].append(change)
+            if row.get("week") == current_period:
+                changes.setdefault(city_name, []).append(dict(_summary_item(xiaoqu, row), change=change))
         else:
             dst["missing"] += 1
 
@@ -277,7 +283,12 @@ def compute_overview(
             round(sum(temps) / len(temps), 1) if temps else None
         )
 
-        rising_source = [item for item in items if item["mom4"] is not None]
+        paired = changes.get(city_name, [])
+        prices = price_rows.get(city_name, [])
+        mid = statistics.median(temps) if temps else 0
+        # 跳过中位数并列的样本，不让同一温度同时进入高低两榜。
+        hot = [i for i in items if i["temperature"] > mid]
+        cold = [i for i in items if i["temperature"] < mid]
 
         total = totals[city_name]
         n_insufficient = insufficient.get(city_name, 0)
@@ -341,10 +352,12 @@ def compute_overview(
                 ),
                 "districts": districts_out,
                 "readings": readings_out,
-                "top_hot": _top(items, "temperature", reverse=True),
-                "top_cold": _top(items, "temperature", reverse=False),
-                "top_rising": _top(rising_source, "mom4", reverse=True),
-                "top_falling": _top(rising_source, "mom4", reverse=False),
+                "top_hot": _top(hot, "temperature", reverse=True),
+                "top_cold": _top(cold, "temperature", reverse=False),
+                "top_rising": _top([i for i in paired if i["change"] > 0], "change", reverse=True) if len(paired)>1 else [],
+                "top_falling": _top([i for i in paired if i["change"] < 0], "change", reverse=False) if len(paired)>1 else [],
+                "price_up": _top([i for i in prices if i["mom4"] > 0], "mom4", True),
+                "price_down": _top([i for i in prices if i["mom4"] < 0], "mom4", False),
             }
         )
 

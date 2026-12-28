@@ -176,15 +176,15 @@ def test_top_hot_and_cold_sorted(conn: sqlite3.Connection) -> None:
             }
 
 
-def test_top_rising_and_falling_only_non_null_mom4(conn: sqlite3.Connection) -> None:
-    """``top_rising`` / ``top_falling`` 只含 mom4 非空行，且分别降序 / 升序。"""
+def test_top_rising_and_falling_by_temperature(conn: sqlite3.Connection) -> None:
+    """``top_rising`` / ``top_falling`` 只含方向正确的温度差，且分别降序 / 升序。"""
     result = compute_overview(conn)
     for city in result["cities"]:
         # 所有条目 mom4 非空。
-        assert all(item["mom4"] is not None for item in city["top_rising"])
-        assert all(item["mom4"] is not None for item in city["top_falling"])
-        rising = [item["mom4"] for item in city["top_rising"]]
-        falling = [item["mom4"] for item in city["top_falling"]]
+        assert all(item["change"] > 0 for item in city["top_rising"])
+        assert all(item["change"] < 0 for item in city["top_falling"])
+        rising = [item["change"] for item in city["top_rising"]]
+        falling = [item["change"] for item in city["top_falling"]]
         assert rising == sorted(rising, reverse=True)
         assert falling == sorted(falling)
         assert len(city["top_rising"]) <= 5
@@ -472,7 +472,7 @@ def test_api_overview(live_server: dict) -> None:
                 "total", "insufficient", "insufficient_ratio",
                 "temperature_delta", "delta_count", "delta_insufficient",
                 "delta_insufficient_ratio", "districts", "readings",
-            "top_hot", "top_cold", "top_rising", "top_falling",
+            "top_hot", "top_cold", "top_rising", "top_falling", "price_up", "price_down",
         }
         assert isinstance(city["temperature"], float)
         assert city["count"] == 2
@@ -498,7 +498,7 @@ def test_compute_overview_city_filter(conn: sqlite3.Connection) -> None:
     beijing = result["cities"][0]
     assert beijing["count"] == 2
     names = {item["name"] for item in beijing["top_hot"]}
-    assert names == {"望京A", "中关村B"}
+    assert names.isdisjoint(item["name"] for item in beijing["top_cold"])
 
 
 def test_compute_overview_district_filter(conn: sqlite3.Connection) -> None:
@@ -507,11 +507,11 @@ def test_compute_overview_district_filter(conn: sqlite3.Connection) -> None:
     assert [c["city"] for c in result["cities"]] == ["北京"]
     chaoyang = result["cities"][0]
     assert chaoyang["count"] == 1
-    # 唯一小区的 name 出现在各榜单（mom4 非空的榜单也应有它）。
+    # 单样本不得排名。
     hot_names = [item["name"] for item in chaoyang["top_hot"]]
     cold_names = [item["name"] for item in chaoyang["top_cold"]]
-    assert hot_names == ["望京A"]
-    assert cold_names == ["望京A"]
+    assert hot_names == []
+    assert cold_names == []
     # 均值即该小区最新行 temperature（1 位小数）。
     xiaoqu = storage.list_xiaoqu(conn, city="北京", district="朝阳")[0]
     series = storage.get_metric_series(conn, xiaoqu["id"])
@@ -584,7 +584,7 @@ def test_api_overview_filtered(live_server: dict) -> None:
     assert headers["content-type"] == "application/json; charset=utf-8"
     assert [c["city"] for c in payload["cities"]] == ["北京"]
     assert payload["cities"][0]["count"] == 1
-    assert {item["name"] for item in payload["cities"][0]["top_hot"]} == {"望京A"}
+    assert payload["cities"][0]["top_hot"] == []
 
 
 def test_api_districts(live_server: dict) -> None:
@@ -606,3 +606,17 @@ def test_api_districts(live_server: dict) -> None:
         {"city": "天津", "district": "河西"},
     ]
 
+
+
+def test_price_and_temperature_can_move_in_opposite_directions(conn):
+    for name, temp, mom in [("望京A", 40, .02), ("中关村B", 60, -.02)]:
+        conn.execute("""UPDATE xiaoqu_metric_weekly SET temperature=CASE WHEN week=? THEN ? ELSE 50 END,
+                     mom4=? WHERE xiaoqu_id IN (SELECT id FROM xiaoqu WHERE name=?)""",
+                     (LAST_WEEK,temp,mom,name))
+    data = compute_overview(conn,city="北京")["cities"][0]
+    assert [i["name"] for i in data["top_rising"]] == ["中关村B"]
+    assert [i["name"] for i in data["top_falling"]] == ["望京A"]
+    assert [i["name"] for i in data["price_up"]] == ["望京A"]
+    assert [i["name"] for i in data["price_down"]] == ["中关村B"]
+    single = compute_overview(conn,city="北京",district="朝阳")["cities"][0]
+    assert not any(single[k] for k in ("top_hot","top_cold","top_rising","top_falling"))
